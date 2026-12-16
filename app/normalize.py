@@ -1,0 +1,78 @@
+"""Normalisation primitives: dates, money, names, tax codes."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from datetime import date
+
+ERA_OFFSETS = {"令和": 2018, "平成": 1988, "昭和": 1925, "大正": 1911, "明治": 1867}
+
+_ERA_RE = re.compile(r"(令和|平成|昭和|大正|明治)\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日")
+_ISO_RE = re.compile(r"(\d{4})\s*[年/.\-]\s*(\d{1,2})\s*[月/.\-]\s*(\d{1,2})")
+_MONEY_RE = re.compile(r"^\d+$")
+_NEG_PREFIX = "△▲-−－"
+
+
+def nfkc(text: str) -> str:
+    return unicodedata.normalize("NFKC", text or "")
+
+
+def parse_date(raw: str | None) -> date | None:
+    """2026年1月7日 / 2026/01/18 / 2026-01-07 / 令和8年2月5日 -> date."""
+    if not raw:
+        return None
+    s = nfkc(raw)
+    m = _ERA_RE.search(s)
+    if m:
+        era, year, month, day = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        try:
+            return date(ERA_OFFSETS[era] + year, month, day)
+        except ValueError:
+            return None
+    m = _ISO_RE.search(s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def parse_money(raw: str | None) -> int | None:
+    """'¥1,250' / '△ 30,000' / '150,000' -> int. Returns None if not numeric."""
+    if raw is None:
+        return None
+    s = nfkc(raw).strip().replace(",", "").replace("¥", "").replace("￥", "").replace(" ", "")
+    negative = bool(s) and s[0] in _NEG_PREFIX
+    if negative:
+        s = s[1:]
+    if not _MONEY_RE.match(s or ""):
+        return None
+    value = int(s)
+    return -value if negative else value
+
+
+def parse_rate(raw: str | None) -> int | None:
+    """'8%' / '10％' -> 8 / 10."""
+    if not raw:
+        return None
+    m = re.search(r"(\d{1,2})\s*[%％]", nfkc(raw))
+    return int(m.group(1)) if m else None
+
+
+def tax_code_for_rate(rate: int | None) -> str | None:
+    return {10: "T10", 8: "T08"}.get(rate or -1)
+
+
+def normalize_name(name: str | None) -> str:
+    if not name:
+        return ""
+    s = re.sub(r"\s+", "", nfkc(name))
+    for suffix in ("株式会社", "有限会社", "合同会社", "合名会社", "合資会社"):
+        s = s.replace(suffix, "")
+    return s.replace("(株)", "").replace("(有)", "")
+
+
+def compact(text: str) -> str:
+    """Whitespace-insensitive form used for evidence substring checks."""
+    return re.sub(r"\s+", "", nfkc(text))

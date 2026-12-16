@@ -1,0 +1,44 @@
+"""Configuration. Reads .env; never logs secrets."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Settings:
+    api_base_url: str = os.environ.get("API_BASE_URL", "http://localhost:8080")
+    api_key: str = os.environ.get("API_KEY", "demo-key-1234")
+    ui_port: int = _int("UI_PORT", 8000)
+    llm_mode: str = os.environ.get("LLM_MODE", "replay")
+    max_model_calls: int = _int("MAX_MODEL_CALLS_PER_RUN", 25)
+    critical_confidence: float = _float("CRITICAL_CONFIDENCE", 0.85)
+    gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    gemini_model_final: str = os.environ.get("GEMINI_MODEL_FINAL", "gemini-3.5-flash")
+
+    @property
+    def has_key(self) -> bool:
+        return bool(os.environ.get("GEMINI_API_KEY"))
+
+
+settings = Settings()
