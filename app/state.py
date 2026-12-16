@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS review_drafts (
     approved_total   INTEGER,
     updated_at       TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_log (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    action           TEXT NOT NULL,        -- reset_state | reopen | ...
+    detail           TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
 """
 
 # Columns added after the first release. `conn` from an older run still opens:
@@ -254,7 +260,29 @@ def all_documents(conn: sqlite3.Connection) -> list[dict]:
     return [dict(r) for r in conn.execute("SELECT * FROM documents ORDER BY file")]
 
 
-def reset(conn: sqlite3.Connection) -> None:
+def record_audit(conn: sqlite3.Connection, action: str, detail: str) -> int:
+    """Append-only: nothing in the pipeline updates or deletes these rows."""
+    cur = conn.execute(
+        "INSERT INTO audit_log (action, detail, created_at) VALUES (?,?,?)",
+        (action, detail, now()),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def all_audit(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM audit_log ORDER BY id")]
+
+
+def reset(conn: sqlite3.Connection, reason: str | None = None) -> int | None:
+    """Clear the working state. `audit_log` survives on purpose.
+
+    A reset is itself an event that has to be explainable later, so the reason is
+    written after the wipe and is the one record the wipe cannot remove.
+    """
     for table in ("documents", "postings", "reviews", "review_tasks", "review_drafts"):
         conn.execute(f"DELETE FROM {table}")
     conn.commit()
+    if reason:
+        return record_audit(conn, "reset_state", reason)
+    return None

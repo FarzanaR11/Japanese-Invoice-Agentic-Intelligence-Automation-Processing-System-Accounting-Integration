@@ -7,10 +7,10 @@ import os
 import sys
 from pathlib import Path
 
-from .config import settings
+from .config import ROOT, settings
 from .extract_vision import STATS, reset_stats
 from .pipeline import analyse_file
-from .state import all_postings, connect, reset as reset_state
+from .state import all_audit, all_postings, connect, reset as reset_state
 
 CATEGORY = {
     "posted": "auto_posted",
@@ -147,8 +147,15 @@ def cmd_review(args) -> int:
 
 def cmd_reset(args) -> int:
     conn = connect(args.db)
-    reset_state(conn)
+    audit_id = reset_state(conn, args.reason)
     print(f"local state cleared ({args.db or 'out/app.db'})")
+    print(f"audit entry #{audit_id}: {args.reason}")
+    return 0
+
+
+def cmd_audit(args) -> int:
+    conn = connect(args.db)
+    print(json.dumps(all_audit(conn), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -156,6 +163,78 @@ def cmd_state(args) -> int:
     conn = connect(args.db)
     print(json.dumps(all_postings(conn), ensure_ascii=False, indent=2, default=str))
     return 0
+
+
+def _http_ok(url: str, headers: dict | None = None) -> bool:
+    import httpx
+    try:
+        return httpx.get(url, headers=headers or {}, timeout=1.5).status_code < 500
+    except Exception:                             # noqa: BLE001 - "not answering yet"
+        return False
+
+
+def _spawn(cmd: list[str], log: Path) -> int:
+    import subprocess
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as fh:
+        p = subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                             stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+    return p.pid
+
+
+def _wait_until(check, seconds: float = 25.0) -> bool:
+    import time
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def cmd_up(args) -> int:
+    """One command: make sure the API and the UI are up, run the batch, summarise.
+
+    It never reposts: if the local audit trail already says an invoice was posted
+    and the API has lost it, the batch reports `local_ahead_of_api` and stops
+    there, exactly as it does when run by hand.
+    """
+    from .reconcile_state import reconcile_state
+
+    headers = {"X-API-Key": settings.api_key}
+    mode = "replay" if settings.llm_mode != "live" else "live"
+    print(f"LLM_MODE={mode}   UI_DRY_RUN={os.environ.get('UI_DRY_RUN', '1')}")
+
+    if _http_ok(f"{settings.api_base_url}/partners", headers):
+        print(f"accounting API already answering on {settings.api_base_url} - reusing it")
+    else:
+        pid = _spawn([sys.executable, str(ROOT / "accounting_api.py")], ROOT / "out" / "api.log")
+        if not _wait_until(lambda: _http_ok(f"{settings.api_base_url}/partners", headers)):
+            print(f"accounting API did not come up (pid {pid}); see out/api.log")
+            return 1
+        print(f"accounting API started on {settings.api_base_url} (pid {pid})")
+
+    ui_url = f"http://127.0.0.1:{args.port}"
+    if _http_ok(ui_url + "/"):
+        print(f"review UI already answering on {ui_url} - reusing it")
+    else:
+        pid = _spawn([sys.executable, "-m", "app.cli", "ui", "--port", str(args.port)],
+                     ROOT / "out" / "ui.log")
+        if not _wait_until(lambda: _http_ok(ui_url + "/")):
+            print(f"review UI did not come up (pid {pid}); see out/ui.log")
+            return 1
+        print(f"review UI started on {ui_url} (pid {pid})")
+
+    rc = cmd_batch(argparse.Namespace(dir=None, limit=None, model=None,
+                                      no_post=False, db=None))
+
+    rec = reconcile_state(None)
+    print("\n=== FINAL STATE ===")
+    print(f"  GET /invoices  {rec['api_count']} records")
+    print(f"  local audit    {rec['local_posted_count']} posted")
+    print(f"  discrepancy    {rec['has_discrepancy']} (never repaired automatically)")
+    print(f"  review UI      {ui_url}")
+    return rc
 
 
 def cmd_ui(args) -> int:
@@ -200,8 +279,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true")
     p.set_defaults(func=cmd_review)
 
-    p = sub.add_parser("reset-state", help="clear local state (demo only)")
+    p = sub.add_parser("reset-state", help="clear local state and log why")
+    p.add_argument("--reason", required=True,
+                   help="why the working state is being wiped; kept in the audit log")
     p.set_defaults(func=cmd_reset)
+
+    p = sub.add_parser("audit", help="print the append-only audit log")
+    p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser("state", help="dump local postings")
     p.set_defaults(func=cmd_state)
@@ -210,6 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=settings.ui_port)
     p.set_defaults(func=cmd_ui)
+
+    p = sub.add_parser("up", help="start API + UI if needed, run the batch, print the summary")
+    p.add_argument("--port", type=int, default=settings.ui_port)
+    p.set_defaults(func=cmd_up)
 
     args = parser.parse_args(argv)
     return args.func(args)
