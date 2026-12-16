@@ -100,6 +100,21 @@ A live text-only OpenRouter check on 2026-12-16 authenticated successfully but r
 (temporary upstream rate limit on the free model). Live invoice-image fallback has not been
 verified live; it is covered only by mocked tests.
 
+## Screenshots / Evidence
+
+`screenshots/` contains four local review-UI captures. They document the test/mock accounting API
+workflow and UI decisions; they are not evidence of production accounting transactions.
+
+- `dashboard.png` — review queue/dashboard after the test run: 10 registered in the local mock
+  accounting API, 10 local audit rows, invoices 08/09 posted, 07 duplicate and 10 blocked.
+- `invoice_10 blocked_unknown supplier.png` — invoice 10 blocked because the supplier is not in
+  the fixed test partner master; no approval path is offered.
+- `invoice_07 duplicate detection.png` — invoice 07 duplicate read-only detail with failed-check
+  and duplicate-match evidence against the existing content key.
+- `invoice_08 bank-change warning_human review.png` — invoice 08 handwritten payment-note
+  warning (`applied: false`), human-review approval, local test posting result (`ACC-0009`) and
+  audit trail.
+
 ## What is committed, what is not
 
 - `llm_cache/` — committed on purpose, so replay needs no key.

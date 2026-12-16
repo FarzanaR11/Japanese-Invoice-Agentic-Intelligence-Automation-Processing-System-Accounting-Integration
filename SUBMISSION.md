@@ -216,6 +216,18 @@ Verification has two distinct layers, kept separate here so the counts are not c
 - **Replay idempotency:** re-ran the batch with the cache in `replay` mode: 0 model calls,
   0 new postings, identical accounting IDs.
 
+**Screenshot evidence (`screenshots/`)**
+
+The four PNGs in `screenshots/` are local review-UI captures of the test/mock accounting API
+workflow; they are not production accounting transactions.
+
+| File | What the capture shows |
+|---|---|
+| `dashboard.png` | Review queue/dashboard after the test run: 10 registered in the local mock accounting API and 10 local audit rows, with 08/09 posted, 07 duplicate and 10 blocked. |
+| `invoice_10 blocked_unknown supplier.png` | Invoice 10 blocked because the supplier is not in the fixed test partner master; no approval path is offered. |
+| `invoice_07 duplicate detection.png` | Invoice 07 duplicate read-only detail with failed `line_amounts` and duplicate-match evidence against the existing content key. |
+| `invoice_08 bank-change warning_human review.png` | Invoice 08 handwritten payment-note warning (`applied: false`), human-review approval, local test posting result (`ACC-0009`) and audit trail. |
+
 **A case where the AI got it wrong**
 
 Invoice 08. The model transcribed `普通 1234567` and the handwritten `5 に変更` into a single
