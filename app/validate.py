@@ -81,10 +81,19 @@ def reconcile(doc: dict, rates: dict[str, float]) -> tuple[list[Check], dict]:
                          "unknown_codes": unknown}))
 
     # 4. total
+    by_name = {c.name: c for c in checks}
     expected_total = subtotal_from_lines + expected_tax
-    checks.append(Check("total",
-                        "pass" if expected_total == doc.get("total_amount") else "fail",
-                        {"expected": expected_total, "received": doc.get("total_amount")}))
+    total_ok = expected_total == doc.get("total_amount")
+    total_detail = {"expected": expected_total, "received": doc.get("total_amount")}
+    if not total_ok and isinstance(doc.get("total_amount"), int):
+        delta = doc["total_amount"] - expected_total
+        total_detail["delta"] = delta
+        # a supplier that rounds the tax on the total (rather than flooring per
+        # code, as the API does) lands here: 1-2 yen out, everything else clean
+        if (abs(delta) <= 2 and by_name["subtotal"].status == "pass"
+                and by_name["tax"].status == "pass"):
+            total_detail["supplier_rounding_differs"] = True
+    checks.append(Check("total", "pass" if total_ok else "fail", total_detail))
 
     # 5. dates
     issue, due = doc.get("issue_date"), doc.get("due_date")
@@ -99,7 +108,7 @@ def reconcile(doc: dict, rates: dict[str, float]) -> tuple[list[Check], dict]:
 
     return checks, {
         "subtotal_from_lines": subtotal_from_lines,
-        "tax_by_code_from_lines": by_code,
+        "taxable_base_by_code_from_lines": by_code,
         "expected_tax_by_code": expected_tax_by_code,
         "expected_tax": expected_tax,
         "expected_total": expected_total,

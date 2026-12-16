@@ -53,11 +53,24 @@ def parse_money(raw: str | None) -> int | None:
 
 
 def parse_rate(raw: str | None) -> int | None:
-    """'8%' / '10％' -> 8 / 10."""
+    """'8%' / '10％' / '10' / '0.1' -> 8 / 10 / 10 / 10.
+
+    Vision models return the rate column inconsistently: sometimes '10%',
+    sometimes a bare '10'. Both mean ten percent, so a bare number is accepted.
+    """
     if not raw:
         return None
-    m = re.search(r"(\d{1,2})\s*[%％]", nfkc(raw))
-    return int(m.group(1)) if m else None
+    s = nfkc(raw).strip()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*[%％]", s)
+    if m:
+        value = float(m.group(1))
+    elif re.fullmatch(r"\d+(?:\.\d+)?", s):
+        value = float(s)
+    else:
+        return None
+    if 0 < value <= 1 and "." in s:   # '0.1' == 10%; a bare '1' is 1%
+        value *= 100
+    return int(round(value))
 
 
 def tax_code_for_rate(rate: int | None) -> str | None:

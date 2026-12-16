@@ -6,51 +6,11 @@ import json
 import sys
 
 from .config import settings
-from .ingest import classify
-from .partners import fetch_partners, match_partner
-from .validate import (check_duplicate, check_evidence, check_identity, fetch_rates,
-                       reconcile)
-from .decide import confirm_critical, decide
-from .extract_textlayer import parse_pdf
+from .pipeline import analyse_file
 
 
 def analyse(path: str) -> dict:
-    kind = classify(path)
-    if kind != "pdf_text":
-        raise SystemExit(f"{path}: classified as {kind}; the vision extractor is not wired up yet")
-
-    doc = parse_pdf(path)
-    partners = fetch_partners()
-    rates = fetch_rates()
-    match = match_partner(doc["partner"]["printed_name"],
-                          doc["partner"]["registration_no"], partners)
-
-    checks, recon = reconcile(doc, rates)
-    checks.append(check_identity(doc, match))
-    checks.append(check_evidence(doc))
-    checks.append(check_duplicate(doc, match))
-    by_name = {c.name: c for c in checks}
-
-    confirmations = confirm_critical(doc, match, checks, by_name)
-    decision = decide(doc, match, checks, confirmations)
-
-    return {
-        "extraction": {k: v for k, v in doc.items() if not k.startswith("_")},
-        "partner_match": {
-            "partner_code": match.partner["partner_code"] if match.partner else None,
-            "method": match.method,
-            "confirmed": match.confirmed,
-            "detail": match.detail,
-        },
-        "checks": [c.as_dict() for c in checks],
-        "reconciliation": recon,
-        "critical_fields": confirmations,
-        "decision": {
-            "state": decision.state,
-            "auto_post": decision.auto_post,
-            "reasons": decision.reasons,
-        },
-    }
+    return analyse_file(path)
 
 
 def _print_human(result: dict) -> None:
@@ -61,8 +21,9 @@ def _print_human(result: dict) -> None:
     print(f"dates          issue {ex['issue_date']}   due {ex['due_date']}")
     print(f"lines          {len(ex['lines'])}")
     for i, l in enumerate(ex["lines"]):
+        amount = f"{l['amount']:>9,}" if l["amount"] is not None else "     None"
         print(f"  [{i}] {l['description']:<22} qty={l['quantity']!s:<5} unit={l['unit']!s:<3} "
-              f"price={l['unit_price']!s:<7} amount={l['amount']:>9,} tax={l['tax_code']}")
+              f"price={l['unit_price']!s:<7} amount={amount} tax={l['tax_code']}")
     print(f"printed        subtotal={ex['subtotal']:,}  tax={ex['tax_amount']:,}  total={ex['total_amount']:,}")
 
     r = result["reconciliation"]

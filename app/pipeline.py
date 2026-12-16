@@ -1,0 +1,137 @@
+"""One pipeline used by the CLI, the checkpoint scripts and the UI.
+
+text PDF -> deterministic parser (no model)
+scan/image -> Gemini vision, one call per page, cached on disk
+then: partner match -> reconciliation -> critical-field confirmation -> decision
+"""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from .config import settings
+from .decide import confirm_critical, decide, format_valid_invoice_number
+from .extract_textlayer import parse_pdf
+from .extract_vision import extract_page, prepare_image, rasterise, CacheMiss
+from .ingest import classify
+from .normalize_vision import normalize_vision
+from .partners import fetch_partners, match_partner
+from .validate import (check_duplicate, check_evidence, check_identity, fetch_rates,
+                       reconcile, registered_invoices)
+
+
+def file_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _merge_pages(docs: list[dict], source: str) -> dict:
+    """Merge per-page vision results into one document. Single page is the common case."""
+    if len(docs) == 1:
+        return docs[0]
+    first = dict(docs[0])
+    first["page_count"] = len(docs)
+    first["lines"] = [l for d in docs for l in d["lines"]]
+    for key in ("invoice_number", "issue_date", "due_date", "partner"):
+        if not first.get(key):
+            for d in docs[1:]:
+                if d.get(key):
+                    first[key] = d[key]
+                    break
+    for key in ("subtotal", "tax_amount", "total_amount", "tax_breakdown"):
+        if key == "tax_breakdown":
+            first[key] = [t for d in docs for t in d.get(key, [])]
+        elif first.get(key) is None:
+            for d in docs[1:]:
+                if d.get(key) is not None:
+                    first[key] = d[key]
+                    break
+    for key in ("handwritten_annotations", "notes", "suspicious_notes", "warnings"):
+        first[key] = [x for d in docs for x in d.get(key, [])]
+    confs = [d.get("confidence") or {} for d in docs]
+    first["confidence"] = {k: min(c[k] for c in confs if k in c)
+                           for k in (confs[0] if confs else {})}
+    first["evidence"] = {k: v for d in docs for k, v in d.get("evidence", {}).items()}
+    first["source"] = source
+    first["_page_texts"] = []
+    return first
+
+
+def extract_document(path: str | Path, model: str | None = None) -> dict:
+    path = Path(path)
+    kind = classify(path)
+    if kind == "pdf_text":
+        return parse_pdf(path)
+
+    sha = file_sha256(path)
+    if kind == "pdf_scan":
+        pages = rasterise(str(path))
+    else:
+        pages = [path.read_bytes()]
+
+    docs = []
+    for i, raw_page in enumerate(pages, start=1):
+        image_bytes, mime = prepare_image(raw_page, kind == "pdf_scan")
+        entry = extract_page(image_bytes, mime, sha, i, model=model)
+        docs.append(normalize_vision(entry["response"], str(path), len(pages)))
+    doc = _merge_pages(docs, str(path))
+    doc["extraction_method"] = "vision"
+    return doc
+
+
+def prefix_status_for(doc: dict, match, registered: list[dict]) -> str:
+    """Informational: does the invoice-number prefix agree with this supplier's history?"""
+    if not doc.get("invoice_number") or match.partner is None:
+        return "unknown"
+    same = [r for r in registered if r["partner_code"] == match.partner["partner_code"]]
+    if not same:
+        return "unknown"
+    prefixes = {r["invoice_number"].split("-")[0] for r in same if "-" in r["invoice_number"]}
+    prefix = doc["invoice_number"].split("-")[0]
+    return "match" if prefix in prefixes else "mismatch"
+
+
+def analyse_file(path: str | Path, model: str | None = None) -> dict:
+    doc = extract_document(path, model=model)
+
+    partners = fetch_partners()
+    rates = fetch_rates()
+    registered = registered_invoices()
+
+    match = match_partner(doc["partner"]["printed_name"],
+                          doc["partner"]["registration_no"], partners)
+
+    checks, recon = reconcile(doc, rates)
+    checks.append(check_identity(doc, match))
+    checks.append(check_evidence(doc))
+    checks.append(check_duplicate(doc, match))
+    by_name = {c.name: c for c in checks}
+
+    confirmations = confirm_critical(
+        doc, match, by_name,
+        threshold=settings.critical_confidence,
+        prefix_status=prefix_status_for(doc, match, registered),
+    )
+    decision = decide(doc, match, checks, confirmations)
+
+    return {
+        "extraction": {k: v for k, v in doc.items() if not k.startswith("_")},
+        "partner_match": {
+            "partner_code": match.partner["partner_code"] if match.partner else None,
+            "method": match.method,
+            "confirmed": match.confirmed,
+            "detail": match.detail,
+        },
+        "checks": [c.as_dict() for c in checks],
+        "reconciliation": recon,
+        "critical_fields": confirmations,
+        "decision": {
+            "state": decision.state,
+            "auto_post": decision.auto_post,
+            "reasons": decision.reasons,
+        },
+        "invoice_number_format_valid": format_valid_invoice_number(doc.get("invoice_number")),
+    }

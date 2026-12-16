@@ -1,0 +1,73 @@
+{
+  "key": "2eba890108223ede809ce98c95988569",
+  "model": "gemini-3.5-flash-lite",
+  "file_sha256": "8c645d7f4a685893373858ca75479ede112364b767a980b0a0040402253e8aa1",
+  "page": 1,
+  "prompt_version": "v1",
+  "created_utc": "2026-12-16T07:48:22+00:00",
+  "usage": {
+    "prompt_tokens": 1353,
+    "output_tokens": 604,
+    "thought_tokens": 0,
+    "image_tokens": 1092,
+    "total_tokens": 1957
+  },
+  "finish_reason": "STOP",
+  "response": {
+    "invoice_number": "OSK-26-0128",
+    "issue_date": "2026年1月28日",
+    "due_date": "2026年2月20日",
+    "partner_name": "大阪機械工業株式会社",
+    "registration_no": "T4040004000404",
+    "partner_address": "大阪府東大阪市長田1-2-3",
+    "lines": [
+      {
+        "description": "シャフト加工",
+        "quantity": "37",
+        "unit": "個",
+        "unit_price": "2,733",
+        "rate_percent": "10",
+        "amount": "101,121",
+        "tax_code": ""
+      },
+      {
+        "description": "熱処理",
+        "quantity": "37",
+        "unit": "個",
+        "unit_price": "891",
+        "rate_percent": "10",
+        "amount": "32,967",
+        "tax_code": ""
+      }
+    ],
+    "subtotal": "134,088",
+    "tax_amount": "13,408",
+    "total_amount": "147,497",
+    "tax_breakdown": [
+      {
+        "rate_percent": "10",
+        "base": "134,088",
+        "tax": "13,408"
+      }
+    ],
+    "handwritten_annotations": [],
+    "notes": [
+      "お振込先: 架空銀行 丸の内支店 普通 1234567"
+    ],
+    "suspicious_notes": [],
+    "confidence": {
+      "invoice_number": 1.0,
+      "issue_date": 1.0,
+      "due_date": 1.0,
+      "partner_name": 1.0,
+      "registration_no": 1.0
+    },
+    "evidence": {
+      "invoice_number": "OSK-26-0128",
+      "issue_date": "2026年1月28日",
+      "due_date": "2026年2月20日",
+      "partner_name": "大阪機械工業株式会社",
+      "registration_no": "T4040004000404"
+    }
+  }
+}
