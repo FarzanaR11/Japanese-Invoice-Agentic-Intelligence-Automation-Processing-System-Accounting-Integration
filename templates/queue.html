@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}Review queue{% endblock %}
+{% block body %}
+
+{% if msg %}<div class="banner ok">{{ msg }}</div>{% endif %}
+{% if state.divergence %}
+  <div class="banner warn">
+    The accounting API holds {{ state.api_count }} records but the local audit trail says
+    {{ state.local_count }} were posted. This is reported, not repaired: re-posting behind an
+    operator's back would destroy the evidence that the books lost data. The empty API is the
+    result of the deliberate restart test recorded in the previous checkpoint; this screen has
+    posted nothing and cannot restore it.
+  </div>
+{% endif %}
+
+<div class="panel">
+  <h2>Review queue</h2>
+  <p class="note" style="margin-top:0">
+    Approving registers the <strong>verified amounts</strong> in the accounting system.
+    It does not authorise or change payment. Registration and payment authorisation are
+    separate steps, and nothing on this screen touches bank details.
+    {% if dry_run %}<br><strong>Dry-run mode:</strong> validations and audit rows are
+    real, no invoice is posted.{% endif %}
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>File</th><th>Invoice</th><th>Partner</th><th class="num">Total</th>
+        <th>Gate decision</th><th>Review state</th><th>Reasons</th><th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+      <tr class="clickable">
+        <td class="mono"><a href="/d/{{ r.file }}">{{ r.file }}</a></td>
+        <td class="mono">{{ r.invoice_number or "—" }}</td>
+        <td>{{ r.partner_code or "unknown" }}</td>
+        <td class="num money">{{ "{:,}".format(r.total_amount) if r.total_amount else "—" }}</td>
+        <td><span class="badge b-{{ r.state }}">{{ r.state }}</span></td>
+        <td>
+          {% if r.show_task %}
+            <span class="badge b-{{ r.task_state or 'pending' }}">{{ r.task_state or "pending" }}</span>
+            {% if r.task_reviewer %}<div class="small muted">{{ r.task_reviewer }}
+              {% if r.task_at %}· {{ r.task_at }}{% endif %}</div>{% endif %}
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td class="small">{{ r.reasons | join(", ") }}</td>
+        <td class="small">
+          {% if r.state == "needs_review" %}<a href="/d/{{ r.file }}">review</a>
+          {% elif r.state == "blocked" %}<a href="/d/{{ r.file }}">details</a>
+          {% else %}<a href="/d/{{ r.file }}">read-only</a>{% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="panel">
+  <h2>Counts</h2>
+  <p class="small">
+    gate: {{ counts.needs_review }} needs review · {{ counts.blocked }} blocked ·
+    {{ counts.duplicate }} duplicate ·
+    review: {{ counts.posted }} posted in this session ·
+    {{ counts.pending }} still waiting ·
+    {{ counts.decisions }} human decision(s) on record
+    ({{ counts.rehearsals }} rehearsal{{ "" if counts.rehearsals == 1 else "s" }}, never a registration)
+  </p>
+  <p class="note">
+    If the 8 auto-posted records were still in the API, this set could reach at most 10
+    registered: those 8, plus 09 after a corrected human approval, plus 08 after a human
+    approval for registration only. 07 is a duplicate and 10 stays blocked because the
+    accounting master does not contain that supplier. The API's actual count is shown at the
+    top of the page, and nothing on this screen changes it in dry-run mode.
+  </p>
+</div>
+
+{% endblock %}

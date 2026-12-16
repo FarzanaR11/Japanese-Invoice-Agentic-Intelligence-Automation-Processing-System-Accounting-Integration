@@ -279,8 +279,9 @@ def _req(**kw):
     return ReviewRequest(**base)
 
 
-def test_review_dry_run_revalidates_corrected_amount(invoice_09_result):
-    out = decide_review(invoice_09_result, _req(), dry_run=True)
+def test_review_dry_run_revalidates_corrected_amount(invoice_09_result, tmp_path):
+    out = decide_review(invoice_09_result, _req(), dry_run=True,
+                        db_path=tmp_path / "r.db")
     assert out["original_total"] == 147497
     assert out["approved_total"] == 147496
     assert out["revalidation"]["ok"] is True
@@ -288,28 +289,33 @@ def test_review_dry_run_revalidates_corrected_amount(invoice_09_result):
     assert "review_id" not in out          # dry run writes no audit row
 
 
-def test_review_rejects_same_as_printed(invoice_09_result):
+def test_review_rejects_same_as_printed(invoice_09_result, tmp_path):
     with pytest.raises(ReviewError):
-        decide_review(invoice_09_result, _req(approved_total=147497), dry_run=True)
+        decide_review(invoice_09_result, _req(approved_total=147497), dry_run=True,
+                      db_path=tmp_path / "r.db")
 
 
-def test_review_rejects_an_amount_that_still_does_not_reconcile(invoice_09_result):
-    out = decide_review(invoice_09_result, _req(approved_total=147500), dry_run=True)
+def test_review_rejects_an_amount_that_still_does_not_reconcile(invoice_09_result, tmp_path):
+    out = decide_review(invoice_09_result, _req(approved_total=147500), dry_run=True,
+                        db_path=tmp_path / "r.db")
     assert out["revalidation"]["ok"] is False
     assert "total" in out["revalidation"]["failures"]
     assert out["posted"] is False
 
 
-def test_review_requires_a_named_reviewer_and_a_reason(invoice_09_result):
+def test_review_requires_a_named_reviewer_and_a_reason(invoice_09_result, tmp_path):
     with pytest.raises(ReviewError):
-        decide_review(invoice_09_result, _req(reviewer="  "), dry_run=True)
+        decide_review(invoice_09_result, _req(reviewer="  "), dry_run=True,
+                      db_path=tmp_path / "r.db")
     with pytest.raises(ReviewError):
-        decide_review(invoice_09_result, _req(reason=""), dry_run=True)
+        decide_review(invoice_09_result, _req(reason=""), dry_run=True,
+                      db_path=tmp_path / "r.db")
 
 
-def test_return_to_supplier_posts_nothing(invoice_09_result):
+def test_return_to_supplier_posts_nothing(invoice_09_result, tmp_path):
     out = decide_review(invoice_09_result, _req(action="return_to_supplier",
-                                                approved_total=None), dry_run=True)
+                                                approved_total=None), dry_run=True,
+                        db_path=tmp_path / "r.db")
     assert out["posted"] is False
     assert out["accounting_id"] is None
 

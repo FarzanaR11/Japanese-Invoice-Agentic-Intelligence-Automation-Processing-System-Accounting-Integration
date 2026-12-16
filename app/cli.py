@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -157,6 +158,17 @@ def cmd_state(args) -> int:
     return 0
 
 
+def cmd_ui(args) -> int:
+    import uvicorn
+
+    from .web import app as web_app
+
+    print(f"review UI on http://{args.host}:{args.port}  "
+          f"(dry_run={os.environ.get('UI_DRY_RUN', '1') != '0'})")
+    uvicorn.run(web_app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     parser = argparse.ArgumentParser(prog="python -m app.cli")
@@ -193,6 +205,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("state", help="dump local postings")
     p.set_defaults(func=cmd_state)
+
+    p = sub.add_parser("ui", help="serve the review UI")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=settings.ui_port)
+    p.set_defaults(func=cmd_ui)
 
     args = parser.parse_args(argv)
     return args.func(args)

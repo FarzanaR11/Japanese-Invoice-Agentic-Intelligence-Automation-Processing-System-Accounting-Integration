@@ -1,0 +1,322 @@
+{% extends "base.html" %}
+{% block title %}{{ file }} — review{% endblock %}
+{% set ex = doc.result.extraction %}
+{% block body %}
+<div data-prev="{{ '/d/' ~ prev_file if prev_file else '' }}"
+     data-next="{{ '/d/' ~ next_file if next_file else '' }}"></div>
+
+{% if msg %}<div class="banner ok">{{ msg }}</div>{% endif %}
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+{% if state.divergence %}
+  <div class="banner warn">
+    Local audit trail says {{ state.local_count }} posted, the accounting API holds
+    {{ state.api_count }}. Reported, not repaired: this screen will not re-post an invoice
+    behind an operator's back. The gap comes from the deliberate API-restart test in the
+    previous checkpoint, not from anything done here.
+  </div>
+{% endif %}
+
+<div class="panel" style="display:flex; gap:14px; align-items:baseline; flex-wrap:wrap">
+  <strong class="mono">{{ file }}</strong>
+  <span class="mono">{{ ex.invoice_number or "—" }}</span>
+  <span>{{ partner_printed or "unknown supplier" }}</span>
+  <span class="badge b-{{ doc.decision.state }}">{{ doc.decision.state }}</span>
+  {% if task.state != "not_applicable" %}
+    <span class="badge b-{{ task.state }}">review: {{ task.state }}</span>
+  {% endif %}
+  <span class="spacer" style="margin-left:auto"></span>
+  <span class="small muted">j / k next · a approve · r reject · hotkeys off while typing</span>
+</div>
+
+<div class="grid">
+  <div class="doc">
+    <div class="panel">
+      <h2>Document</h2>
+      <a href="/media/{{ file }}" target="_blank" rel="noopener">
+        <img src="/media/{{ file }}" alt="page 1 of {{ file }}">
+      </a>
+      <p class="note small">Page 1, rendered from the original file. Open in a new tab for the
+        full size.</p>
+    </div>
+  </div>
+
+  <div>
+    <div class="panel">
+      <h2>Identity</h2>
+      <dl class="kv">
+        <dt>printed supplier</dt><dd>{{ partner_printed or "—" }}</dd>
+        <dt>登録番号</dt><dd class="mono">{{ reg_no or "—" }}</dd>
+        <dt>partner code</dt>
+        <dd>{% if doc.result.partner_match.partner_code %}<span class="mono">{{ doc.result.partner_match.partner_code }}</span>
+            <span class="small muted">via {{ doc.result.partner_match.method }}</span>
+          {% else %}<span class="badge b-blocked">not in master</span>{% endif %}</dd>
+        <dt>invoice number</dt><dd class="mono">{{ ex.invoice_number or "—" }}</dd>
+        <dt>issue date</dt><dd class="mono">{{ ex.issue_date or "—" }}</dd>
+        <dt>due date</dt><dd class="mono">{{ ex.due_date or "—" }}</dd>
+        <dt>extraction</dt><dd>{{ ex.extraction_method }}</dd>
+      </dl>
+    </div>
+
+    <div class="panel">
+      <h2>Money as printed</h2>
+      <dl class="kv">
+        <dt>subtotal</dt><dd class="money">¥{{ "{:,}".format(ex.subtotal) if ex.subtotal is not none else "—" }}</dd>
+        <dt>tax</dt><dd class="money">¥{{ "{:,}".format(ex.tax_amount) if ex.tax_amount is not none else "—" }}</dd>
+        <dt>total printed</dt><dd class="money"><strong>¥{{ "{:,}".format(ex.total_amount) if ex.total_amount is not none else "—" }}</strong></dd>
+        {% if total_check and total_check.detail.get("expected") is not none %}
+          <dt>total the API accepts</dt>
+          <dd class="money">¥{{ "{:,}".format(total_check.detail["expected"]) }}
+            {% if total_check.detail.get("delta") %}
+              <span class="badge b-fail">difference {{ total_check.detail["delta"] }}</span>
+            {% endif %}
+          </dd>
+        {% endif %}
+      </dl>
+
+      {% if ex.lines %}
+      <table style="margin-top:12px">
+        <thead><tr><th>Description</th><th class="num">Qty</th><th>Unit</th>
+          <th class="num">Unit price</th><th class="num">Amount</th><th>Tax</th></tr></thead>
+        <tbody>
+        {% for l in ex.lines %}
+          <tr>
+            <td>{{ l.description or "(no description printed)" }}</td>
+            <td class="num">{{ l.quantity if l.quantity is not none else "—" }}</td>
+            <td>{{ l.unit or "—" }}</td>
+            <td class="num money">{{ "{:,}".format(l.unit_price) if l.unit_price is not none else "—" }}</td>
+            <td class="num money">{{ "{:,}".format(l.amount) if l.amount is not none else "—" }}</td>
+            <td class="mono">{{ l.tax_code or "—" }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </div>
+
+    {% if checks %}
+    <div class="panel">
+      <h2>Failed and warning checks</h2>
+      <table class="checks">
+        <thead><tr><th>Check</th><th>Status</th><th class="num">Expected</th>
+          <th class="num">Received</th><th>Detail</th></tr></thead>
+        <tbody>
+        {% for c in checks %}
+          <tr>
+            <td class="mono">{{ c.name }}</td>
+            <td><span class="badge b-{{ c.status }}">{{ c.status }}</span></td>
+            <td class="num money">{{ "{:,}".format(c.detail["expected"]) if c.detail.get("expected") is not none else "—" }}</td>
+            <td class="num money">{{ "{:,}".format(c.detail["received"]) if c.detail.get("received") is not none else "—" }}</td>
+            <td class="check-detail">{{ c.detail | pretty }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <div class="panel">
+      <h2>Why it is here</h2>
+      <p>
+        <strong>gate decision:</strong>
+        <span class="badge b-{{ doc.decision.state }}">{{ doc.decision.state }}</span>
+        <span class="mono small">{{ doc.decision.reasons | join(", ") }}</span>
+      </p>
+      {% if doc.decision.detail %}
+        <pre class="check-detail">{{ doc.decision.detail | pretty }}</pre>
+      {% endif %}
+      {% if result.critical_fields %}
+      <table class="small" style="margin-top:10px">
+        <thead><tr><th>critical field</th><th>confirmed</th><th>source</th><th>detail</th></tr></thead>
+        <tbody>
+        {% for name, info in result.critical_fields.items() %}
+          <tr><td class="mono">{{ name }}</td>
+            <td>{% if info.confirmed %}<span class="badge b-pass">yes</span>
+                {% else %}<span class="badge b-fail">no</span>{% endif %}</td>
+            <td>{{ info.source }}</td><td class="small muted">{{ info.detail }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </div>
+
+    {% if result.annotations and result.annotations.detected %}
+    <div class="panel" style="border-color:#e2b5b0">
+      <h2>Handwritten annotation — payment detail</h2>
+      <p class="banner err" style="margin-bottom:10px">
+        The scan carries a hand-written change next to the payment details. It is recorded as an
+        annotation only. It has not been extracted as an account number, not normalised, not stored
+        as a replacement and not applied — and approving below will not change or validate any
+        payment detail.
+      </p>
+      {% for e in result.annotations.evidence %}
+        <p class="small"><strong>{{ e.source }}</strong>
+          <span class="mono">{{ e.text }}</span></p>
+      {% endfor %}
+      <p class="note small">{{ result.annotations.policy }}</p>
+    </div>
+    {% endif %}
+
+    {% if doc.decision.state == "needs_review" and task.state in ("pending", "approving") %}
+    <div class="panel">
+      <h2>Decide</h2>
+      {% if doc.decision.detail.get("bank_change") %}
+        <p class="banner warn" style="margin-bottom:10px">
+          Approval covers <strong>registration of the verified amounts only</strong>. It does not
+          validate, change or authorise payment details. The bank change must be handled by the
+          payment team and confirmed with the supplier; the reason you type is logged with your
+          name and the time. A tick box is not enough, so there is none.
+        </p>
+      {% endif %}
+      {% if total_check and total_check.detail.get("printed_total_inconsistent") %}
+        <p class="banner warn" style="margin-bottom:10px">
+          The printed figures contradict each other. To register this invoice you must approve a
+          corrected total; the printed amount stays on record next to it.
+        </p>
+      {% endif %}
+
+      <form id="approve-form" method="post" action="/d/{{ file }}/approve" data-once>
+        <div class="row">
+          <div>
+            <label for="reviewer">Your name (self-declared, not authenticated)</label>
+            <input id="reviewer" name="reviewer" type="text" autocomplete="off"
+                   value="{{ draft.reviewer if draft and draft.reviewer else '' }}" required>
+          </div>
+          <div>
+            <label for="approved-total">Corrected total (leave empty to register the printed total)</label>
+            <input id="approved-total" name="approved_total" type="text" inputmode="numeric"
+                   autocomplete="off" data-printed="{{ ex.total_amount }}"
+                   value="{{ draft.approved_total if draft and draft.approved_total else '' }}"
+                   placeholder="{{ ex.total_amount }}">
+            <div class="small muted" id="amount-preview" style="margin-top:4px"></div>
+          </div>
+        </div>
+        <label for="reason">Reason (required, at least {{ min_reason }} characters, logged)</label>
+        <textarea id="reason" name="reason" required
+          placeholder="{% if doc.decision.detail.get('bank_change') %}bank change referred to payment team / confirmed by phone with supplier{% elif total_check and total_check.detail.get('printed_total_inconsistent') %}supplier confirmed the total is a display error; tax line supports 147,496{% else %}why this decision is correct{% endif %}">{{ draft.reason if draft and draft.reason else '' }}</textarea>
+
+        <label for="reason_code">Reject reason code (only used by Reject)</label>
+        <select id="reason_code" name="reason_code">
+          {% for c in reject_codes %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+        </select>
+
+        <div class="actions">
+          <button class="primary" type="submit">
+            {% if dry_run %}Approve &amp; post (dry run){% else %}Approve &amp; post{% endif %}
+          </button>
+          <button type="submit" formaction="/d/{{ file }}/reject">Reject</button>
+          <button type="submit" formaction="/d/{{ file }}/return">Return to supplier</button>
+          <button type="submit" formaction="/d/{{ file }}/save" formnovalidate>Save &amp; next</button>
+        </div>
+        <p class="note small">
+          Approve re-runs every check — line maths, subtotal, tax at the API's floor rule, total,
+          dates, supplier identity and duplicates — and refuses if anything fails.
+        </p>
+      </form>
+    </div>
+    {% endif %}
+
+    {% if doc.decision.state == "blocked" %}
+    <div class="panel">
+      <h2>Blocked: supplier not in the accounting master</h2>
+      <p class="banner err" style="margin-bottom:10px">
+        There is no approval path here. Without a partner code assigned by the accounting system
+        there is no correct posting, and the pipeline will not invent one.
+      </p>
+      <dl class="kv">
+        <dt>extracted supplier</dt><dd>{{ partner_printed or "—" }}</dd>
+        <dt>登録番号</dt><dd class="mono">{{ reg_no or "—" }}</dd>
+        <dt>missing master fields</dt><dd>partner_code, canonical name, registration number</dd>
+        <dt>master size</dt><dd>{{ master_size }} suppliers</dd>
+      </dl>
+      <div class="actions">
+        <a href="/d/{{ file }}/supplier.csv"><button type="button">Download supplier details (CSV)</button></a>
+        <form method="post" action="/d/{{ file }}/recheck" data-once style="display:inline">
+          <button type="submit" {% if not in_master %}disabled title="the accounting master still does not contain this supplier"{% endif %}>
+            Re-check master data
+          </button>
+        </form>
+      </div>
+      <p class="note small">
+        Re-check only becomes available once the supplier exists in the accounting master. The API
+        in this assessment has a fixed partner master, so this document stays blocked by design.
+      </p>
+    </div>
+    {% endif %}
+
+    {% if doc.decision.state == "duplicate" %}
+    <div class="panel">
+      <h2>Duplicate — read only</h2>
+      <p>
+        This file describes an invoice that is already registered. The check uses the normalised
+        content key (partner + invoice number + issue date + total), not the file bytes, so a
+        re-scan and a re-key both match.
+      </p>
+      {% set dup = (result.checks | selectattr("name", "equalto", "duplicate") | list | first) %}
+      {% if dup and dup.detail.get("match") %}
+        <dl class="kv">
+          <dt>matches</dt><dd class="mono">{{ dup.detail["match"].get("accounting_id") or "—" }}</dd>
+          <dt>content key</dt><dd class="mono">{{ dup.detail.get("content_key") }}</dd>
+        </dl>
+      {% endif %}
+      <p class="note">No action is offered: posting it would create a second registration.</p>
+    </div>
+    {% endif %}
+
+    {% if task.state in ("posted", "dry_run_approved", "rejected", "returned") %}
+    <div class="panel">
+      <h2>Outcome</h2>
+      <p><span class="badge b-{{ task.state }}">{{ task.state }}</span>
+        by <strong>{{ task.reviewer }}</strong> at <span class="mono">{{ task.updated_at }}</span>
+        {% if task.accounting_id %} · registered as <span class="mono">{{ task.accounting_id }}</span>{% endif %}
+      </p>
+      <p class="note">{{ task.reason }}</p>
+      {% if task.state == "dry_run_approved" %}
+        <p class="banner warn" style="margin-bottom:0">
+          Dry run: the invoice was not sent to the accounting system. The audit row below records
+          that the approval was exercised and that nothing was posted.
+        </p>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <div class="panel">
+      <h2>Audit trail for this document</h2>
+      {% if reviews %}
+        {% for r in reviews %}
+        <div class="audit">
+          <div class="audit-head">
+            <strong>#{{ r.id }} {{ r.action }}</strong>
+            {% if r.dry_run %}<span class="badge b-dry_run_approved">rehearsal — nothing posted</span>
+            {% elif r.posted %}<span class="badge b-pass">posted {{ r.accounting_id }}</span>
+            {% else %}<span class="badge b-pending">not posted</span>{% endif %}
+            {% if r.reason_code %}<span class="badge b-rejected">{{ r.reason_code }}</span>{% endif %}
+            <span class="small muted">· {{ r.created_at }}</span>
+          </div>
+          <dl class="kv small">
+            <dt>reviewer</dt><dd>{{ r.reviewer }} <span class="muted">(self-declared, not authenticated)</span></dd>
+            <dt>reason</dt><dd>{{ r.reason }}</dd>
+            <dt>money</dt>
+            <dd>
+              printed <span class="money">¥{{ "{:,}".format(r.original_total) if r.original_total is not none else "—" }}</span>
+              {% if r.approved_total is not none %}
+                → approved <span class="money diff">¥{{ "{:,}".format(r.approved_total) }}</span>
+              {% else %}
+                → no amount change
+              {% endif %}
+            </dd>
+            {% if r.accounting_id %}<dt>accounting id</dt><dd class="mono">{{ r.accounting_id }}</dd>{% endif %}
+          </dl>
+        </div>
+        {% endfor %}
+      {% else %}
+        <p class="note">No human decision recorded yet for this document.</p>
+      {% endif %}
+      {% if draft and not draft_is_prefill %}
+        <p class="small muted" style="margin-top:10px">draft saved {{ draft.updated_at }} by
+          {{ draft.reviewer or "unnamed" }}{% if draft.approved_total %}, corrected total
+          {{ "{:,}".format(draft.approved_total) }}{% endif %}</p>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

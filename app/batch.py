@@ -87,6 +87,7 @@ def run_batch(paths: list[Path], model: str | None = None, post: bool = True,
             issue_date=row["issue_date"], total_amount=row["total_amount"],
             content_key=key, extraction_method=ex["extraction_method"],
             state=decision["state"], reasons=decision["reasons"], decision=decision,
+            result=result,
         )
 
         prior = get_posting(conn, key)

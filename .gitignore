@@ -15,9 +15,12 @@ app.db-journal
 app.db-wal
 app.db-shm
 
-# outputs (report.md is committed as evidence)
+# outputs (report.md and the screenshots are committed as evidence)
 out/*
 !out/report.md
+!out/report_checkpoint_d.md
+!out/screenshots/
+!out/screenshots/*.png
 
 # llm_cache/ IS committed on purpose: it lets the demo run in replay mode
 # with no API key. Do not add it here.

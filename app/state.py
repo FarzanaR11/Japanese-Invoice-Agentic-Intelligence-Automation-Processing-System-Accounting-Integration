@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS documents (
     state            TEXT NOT NULL,
     reasons          TEXT NOT NULL,
     decision_json    TEXT NOT NULL,
+    result_json      TEXT,
     first_seen_at    TEXT NOT NULL,
     last_run_at      TEXT NOT NULL
 );
@@ -46,17 +47,43 @@ CREATE TABLE IF NOT EXISTS postings (
 CREATE TABLE IF NOT EXISTS reviews (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     file             TEXT NOT NULL,
-    action           TEXT NOT NULL,        -- approve_corrected_amount | return_to_supplier
+    action           TEXT NOT NULL,        -- approve_corrected_amount | return_to_supplier | reject
     reviewer         TEXT NOT NULL,        -- self-declared; no authentication exists
     reason           TEXT NOT NULL,
+    reason_code      TEXT,
     original_total   INTEGER,
     approved_total   INTEGER,
     revalidation     TEXT,
     posted           INTEGER NOT NULL DEFAULT 0,
+    dry_run          INTEGER NOT NULL DEFAULT 0,
     accounting_id    TEXT,
     created_at       TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS review_tasks (
+    file             TEXT PRIMARY KEY,
+    state            TEXT NOT NULL,        -- pending | approving | posted | dry_run_approved
+                                           --        | rejected | returned
+    reviewer         TEXT,
+    reason           TEXT,
+    accounting_id    TEXT,
+    updated_at       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_drafts (
+    file             TEXT PRIMARY KEY,
+    reviewer         TEXT,
+    reason           TEXT,
+    approved_total   INTEGER,
+    updated_at       TEXT NOT NULL
+);
 """
+
+# Columns added after the first release. `conn` from an older run still opens:
+# SQLite has no IF NOT EXISTS for columns, so add them when they are missing.
+MIGRATIONS = (
+    ("documents", "result_json", "TEXT"),
+    ("reviews", "reason_code", "TEXT"),
+    ("reviews", "dry_run", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def now() -> str:
@@ -69,6 +96,11 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(p)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    for table, column, decl in MIGRATIONS:
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    conn.commit()
     return conn
 
 
@@ -76,25 +108,29 @@ def record_document(conn: sqlite3.Connection, *, file: str, file_sha256: str,
                     partner_code: str | None, invoice_number: str | None,
                     issue_date: str | None, total_amount: int | None,
                     content_key: str, extraction_method: str, state: str,
-                    reasons: list[str], decision: dict) -> None:
+                    reasons: list[str], decision: dict,
+                    result: dict | None = None) -> None:
     ts = now()
     existing = conn.execute("SELECT first_seen_at FROM documents WHERE file = ?",
                             (file,)).fetchone()
     conn.execute(
         """INSERT INTO documents (file, file_sha256, partner_code, invoice_number, issue_date,
                                   total_amount, content_key, extraction_method, state, reasons,
-                                  decision_json, first_seen_at, last_run_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                  decision_json, result_json, first_seen_at, last_run_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(file) DO UPDATE SET
               file_sha256=excluded.file_sha256, partner_code=excluded.partner_code,
               invoice_number=excluded.invoice_number, issue_date=excluded.issue_date,
               total_amount=excluded.total_amount, content_key=excluded.content_key,
               extraction_method=excluded.extraction_method, state=excluded.state,
               reasons=excluded.reasons, decision_json=excluded.decision_json,
+              result_json=coalesce(excluded.result_json, documents.result_json),
               last_run_at=excluded.last_run_at""",
         (file, file_sha256, partner_code, invoice_number, issue_date, total_amount,
          content_key, extraction_method, state, json.dumps(reasons, ensure_ascii=False),
-         json.dumps(decision, ensure_ascii=False), existing["first_seen_at"] if existing else ts, ts),
+         json.dumps(decision, ensure_ascii=False),
+         json.dumps(result, ensure_ascii=False) if result is not None else None,
+         existing["first_seen_at"] if existing else ts, ts),
     )
     conn.commit()
 
@@ -108,7 +144,7 @@ def get_posting(conn: sqlite3.Connection, content_key: str) -> dict | None:
 def record_posting(conn: sqlite3.Connection, *, content_key: str, file: str,
                    partner_code: str, invoice_number: str, accounting_id: str | None,
                    status: str, http_status: int | None, payload: dict,
-                   response: dict | None) -> None:
+                   response: dict | None, commit: bool = True) -> None:
     conn.execute(
         """INSERT INTO postings (content_key, file, partner_code, invoice_number,
                                  accounting_id, status, http_status, payload, response, posted_at)
@@ -121,21 +157,93 @@ def record_posting(conn: sqlite3.Connection, *, content_key: str, file: str,
          http_status, json.dumps(payload, ensure_ascii=False),
          json.dumps(response, ensure_ascii=False) if response else None, now()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def record_review(conn: sqlite3.Connection, *, file: str, action: str, reviewer: str,
                   reason: str, original_total: int | None, approved_total: int | None,
-                  revalidation: dict, posted: bool, accounting_id: str | None) -> int:
+                  revalidation: dict, posted: bool, accounting_id: str | None,
+                  reason_code: str | None = None, dry_run: bool = False,
+                  commit: bool = True) -> int:
     cur = conn.execute(
-        """INSERT INTO reviews (file, action, reviewer, reason, original_total,
-                                approved_total, revalidation, posted, accounting_id, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (file, action, reviewer, reason, original_total, approved_total,
-         json.dumps(revalidation, ensure_ascii=False), int(posted), accounting_id, now()),
+        """INSERT INTO reviews (file, action, reviewer, reason, reason_code, original_total,
+                                approved_total, revalidation, posted, dry_run, accounting_id,
+                                created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (file, action, reviewer, reason, reason_code, original_total, approved_total,
+         json.dumps(revalidation, ensure_ascii=False), int(posted), int(dry_run),
+         accounting_id, now()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(cur.lastrowid)
+
+
+# ------------------------------------------------------------------ review tasks
+def ensure_task(conn: sqlite3.Connection, file: str) -> dict:
+    """Every document that is waiting for a human gets exactly one task row."""
+    conn.execute(
+        "INSERT INTO review_tasks (file, state, updated_at) VALUES (?, 'pending', ?) "
+        "ON CONFLICT(file) DO NOTHING", (file, now()))
+    conn.commit()
+    row = conn.execute("SELECT * FROM review_tasks WHERE file = ?", (file,)).fetchone()
+    return dict(row)
+
+
+def get_task(conn: sqlite3.Connection, file: str) -> dict | None:
+    row = conn.execute("SELECT * FROM review_tasks WHERE file = ?", (file,)).fetchone()
+    return dict(row) if row else None
+
+
+def claim_task(conn: sqlite3.Connection, file: str, reviewer: str) -> bool:
+    """Atomically move pending -> approving. False means someone else got there first.
+
+    The caller must hold a write transaction (BEGIN IMMEDIATE) so that a second
+    request blocks here, then sees `approving` and is told the task is taken.
+    """
+    conn.execute(
+        "INSERT INTO review_tasks (file, state, updated_at) VALUES (?, 'pending', ?) "
+        "ON CONFLICT(file) DO NOTHING", (file, now()))
+    cur = conn.execute(
+        "UPDATE review_tasks SET state = 'approving', reviewer = ?, updated_at = ? "
+        "WHERE file = ? AND state = 'pending'", (reviewer, now(), file))
+    return cur.rowcount == 1
+
+
+def finish_task(conn: sqlite3.Connection, file: str, state: str, reviewer: str,
+                reason: str, accounting_id: str | None) -> None:
+    conn.execute(
+        "UPDATE review_tasks SET state = ?, reviewer = ?, reason = ?, accounting_id = ?, "
+        "updated_at = ? WHERE file = ?",
+        (state, reviewer, reason, accounting_id, now(), file))
+
+
+# ---------------------------------------------------------------------- drafts
+def save_draft(conn: sqlite3.Connection, *, file: str, reviewer: str | None,
+               reason: str | None, approved_total: int | None) -> None:
+    conn.execute(
+        """INSERT INTO review_drafts (file, reviewer, reason, approved_total, updated_at)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(file) DO UPDATE SET
+             reviewer=excluded.reviewer, reason=excluded.reason,
+             approved_total=excluded.approved_total, updated_at=excluded.updated_at""",
+        (file, reviewer, reason, approved_total, now()))
+    conn.commit()
+
+
+def get_draft(conn: sqlite3.Connection, file: str) -> dict | None:
+    row = conn.execute("SELECT * FROM review_drafts WHERE file = ?", (file,)).fetchone()
+    return dict(row) if row else None
+
+
+def reviews_for(conn: sqlite3.Connection, file: str) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM reviews WHERE file = ? ORDER BY id", (file,))]
+
+
+def all_reviews(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM reviews ORDER BY id")]
 
 
 def all_postings(conn: sqlite3.Connection) -> list[dict]:
@@ -147,6 +255,6 @@ def all_documents(conn: sqlite3.Connection) -> list[dict]:
 
 
 def reset(conn: sqlite3.Connection) -> None:
-    for table in ("documents", "postings", "reviews"):
+    for table in ("documents", "postings", "reviews", "review_tasks", "review_drafts"):
         conn.execute(f"DELETE FROM {table}")
     conn.commit()

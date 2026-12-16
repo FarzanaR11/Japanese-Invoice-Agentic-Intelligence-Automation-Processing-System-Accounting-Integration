@@ -2,15 +2,18 @@
 
 - Name: riya
 - Submission date (YYYY-MM-DD): 2026-12-16
-- Hours actually spent: 1.3 h so far (13:13–14:33 on 2026-12-16, taken from `git log` and file
-  timestamps). This document is filled in at each checkpoint; this line is replaced with the
-  final figure when the work stops.
+- Hours actually spent: 1.8 h (13:13–15:01 on 2026-12-16, taken from `git log` and file
+  timestamps). Filled in at each checkpoint from the actual work, not estimated at the end.
+  timestamps). Filled in at each checkpoint from the actual work, not estimated at the end.
 - Repository / how to run it: this directory. `python -m app.cli batch` runs the 12 invoices and
   posts only what the gate approves; `python -m app.cli reconcile` compares the local audit trail
-  with the API. Start `python accounting_api.py` first (unmodified, port 8080).
+  with the API; `python -m app.cli ui` serves the review UI on http://127.0.0.1:8000. Start
+  `python accounting_api.py` first (unmodified, port 8080).
   `LLM_MODE=replay` (the default) uses the committed `llm_cache/` and never calls the network, so
   the whole batch reproduces with no API key. `LLM_MODE=live` needs `GEMINI_API_KEY` in `.env`.
-  Tests: `python -m pytest -q` (57 tests, no network).
+  The UI is dry-run by default (`UI_DRY_RUN=1`): validations and audit rows are real, nothing is
+  posted. Set `UI_DRY_RUN=0` to let an approval reach `POST /invoices`.
+  Tests: `python -m pytest -q` (77 tests, no network, no model calls).
 
 ## 1. Understanding the request
 
@@ -40,7 +43,8 @@ valid shape (scans). Everything else is a review case or a refusal — never a g
 | Tax that does not match the printed rate — floor or half-up? | The API floors (that is its rule). A supplier whose document internally adds up but rounds half-up is a *rounding difference*. A document whose own lines contradict each other is a *data error*. | These two look almost identical numerically and need opposite handling. Conflating them turns a supplier mistake into an automatic correction. |
 | Supplier not in the master (invoice 10)? | Block. Do not invent a partner code, do not post "on account". | Without a partner code there is no correct posting, and a wrong code silently corrupts a supplier ledger. |
 | The mock API keeps records in memory and loses them on restart. Repair that? | No. Report the divergence, leave local state alone, and require an operator. | Auto-repairing destroys the evidence that the books lost data, and would re-post anything that had genuinely been deleted. |
-| Who may approve a held invoice? | A named reviewer typed into the review command. The identity is **self-declared and unverified** — there is no authentication behind it. | Section 6 of the brief asks for human judgement on 08/09; this submission provides the mechanism and the audit row, not an identity provider. |
+| Who may approve a held invoice? | A named reviewer typed into the review page (or the CLI). The identity is **self-declared and unverified** — there is no authentication behind it. | Section 6 of the brief asks for human judgement on 08/09; this submission provides the mechanism and the audit row, not an identity provider. |
+| May the UI "fix" the API count after the restart? | No. It shows the divergence, keeps a read-only count, and offers no re-post action. | Re-posting to make the numbers agree would hide the data loss that the restart test was meant to expose. |
 
 ## 3. Scoping decisions
 
@@ -57,25 +61,38 @@ valid shape (scans). Everything else is a review case or a refusal — never a g
 5. Critical-field confirmation policy and a mutually exclusive decision state machine
    (`approved | blocked | duplicate | needs_review`).
 6. Duplicate detection on a normalised content key, not a file hash.
-7. SQLite audit trail (documents, postings, reviews) and a `reconcile` command that never repairs.
-8. Review commands with revalidation and an audit row; reviewer identity is self-declared.
-9. 57 tests: reconciliation, the two rounding cases, duplicate-by-content, idempotent re-runs,
-    API 409/422 mapping, budget and replay guards, negative controls, a held-out synthetic invoice.
+7. SQLite audit trail (documents, postings, reviews, review tasks, drafts) and a `reconcile`
+   command that never repairs.
+8. Review UI: one server-rendered FastAPI page per document, vanilla JS, no build step. The invoice
+   image sits beside the extracted fields, the failed checks with expected vs received values, and
+   the decision reason. Actions are Approve & post, Reject (reason code), Return to supplier and
+   Save & next; `j`/`k`/`a`/`r` navigate, and hotkeys are disabled while focus is in an input,
+   textarea or select. A money edit requires a reason, shows printed vs corrected, and logs the
+   reviewer name, timestamp and reason. The page renders the stored extraction as-is, so the UI
+   cannot drift from what the gate decided, and every action goes back through the same reviewer
+   code path (revalidation, claim, audit) rather than reimplementing it in the browser.
+9. 77 tests: the review-UI cases the brief names (approve, reject, return, invalid money edit,
+   failed re-validation, double click, two simultaneous approvals) plus reconciliation, both
+   rounding cases, duplicate-by-content, idempotent re-runs, API 409/422 mapping, budget and replay
+   guards, negative controls, a held-out synthetic invoice, and one stub-API write-path test each
+   for 08 and 09.
 
 **What you left out, and why**
 
-- *Review web UI.* Cut deliberately at this checkpoint (it is the next checkpoint's scope). The
-  review path exists as audited commands, which is enough to show the decision logic; a UI adds
-  viewing comfort, not correctness.
-- *Bounding-box highlighting in a UI.* The evidence is already stored per field; drawing it is
-  presentation work.
+- *Editing line items, or any free-form field, in the UI.* The only corrections that matter for
+  these 12 are "the total is wrong" (09) and "the supplier must reissue" (08/09). Both are covered
+  without letting anyone rewrite the arithmetic the gate re-checks.
+- *Bounding-box highlighting in the UI.* The evidence is already stored per field; drawing it is
+  presentation work, and the page shows the rendered document beside the values instead.
+- *An approval path for a blocked document (10).* Offering one would mean guessing a partner code.
+  The page shows the missing master data and exports it as CSV; Re-check stays disabled until the
+  accounting master really contains that supplier.
+- *A confirmation tick box for 08.* A tick is not a reason. The form has no checkbox, and posting
+  stays unavailable until a human types a reason, which is logged with their name and the time.
 - *Vision re-extraction of text PDFs as a second opinion.* Doubles cost to re-check what a
   deterministic parse already decided; the reconciliation gate is a better second opinion.
 - *ETag/If-Match idempotency keys.* The API has no such contract, so idempotency is enforced
   locally on the content key and verified by re-running.
-- *A UI for editing line items.* The only human corrections that matter for these 12 are "the
-  total is wrong" (09) and "the supplier must reissue" (09), both of which the review command
-  covers without letting anyone rewrite arithmetic.
 - *Email/mailbox ingestion, multi-currency, 軽減税率 bookkeeping beyond code selection.*
 
 Order was deliberate: gate and audit trail first, because they are what makes an automatic posting
@@ -112,9 +129,19 @@ file ──classify──┬─ text layer ──► deterministic parser (0 mod
   reproducible in `replay` mode with no key. Committed on purpose.
 - **SQLite for state.** The API keeps records in memory; the audit trail must not. One file, no
   server, and the unique content key gives idempotency at the storage layer as well as the gate.
+- **The review UI is a thin surface over the same decision code.** FastAPI + Jinja, no JavaScript
+  framework: the page renders the stored extraction and posts a form back to `app.review`, which
+  re-runs every check, claims the task inside `BEGIN IMMEDIATE`, and writes the audit row in the
+  same transaction as the posting. The double-click guarantee is therefore server-side — a browser
+  button guard is a nicety, not the control — and two simultaneous approvals block on the
+  transaction, with the loser told who already decided. `UI_DRY_RUN=1` is the default, so the demo
+  exercises validations and audit rows without money leaving the building.
 - **Rejected:** hashing files for duplicate detection (defeated by a re-scan), letting the model
   compute tax (it cannot be audited), auto-correcting a 1-yen gap (that is a supplier question, not
   an arithmetic one), and repairing local/API divergence automatically (it hides data loss).
+- **Rejected in the UI:** a checkbox instead of a typed reason for 08, an approval button on a
+  blocked or duplicate document, any bank/account field, and any action that re-posts behind an
+  operator's back to "fix" the API count.
 
 ## 5. How you used AI, and how you checked it
 
@@ -140,6 +167,11 @@ summary.
   revalidation.
 - Re-ran the batch with the cache in `replay` mode: 0 model calls, 0 new postings, identical
   accounting IDs.
+- Drove the real UI in a real browser (headless Chrome against `python -m app.cli ui`), not only
+  through the test client, and read the rendered pages: queue, 08's annotation panel, 09 before and
+  after the rehearsal. The screenshots in `out/screenshots/` are those captures. Two things were
+  fixed by looking at them rather than at the tests: the audit table was unreadable when a reason
+  was long, and the form lost the rehearsed values after a dry run.
 
 **A case where the AI got it wrong**
 
@@ -164,17 +196,33 @@ and the code now distinguishes the two by testing whether the document is self-c
 | 05 | posted, ACC-0005 | Scan with 式 lines that carry no quantity or unit price; the line amount is still checked, so the reconciliation is unaffected. |
 | 06 | posted, ACC-0006 | Printed name ヤマダ製作所 vs master 株式会社山田製作所. Matched on 登録番号 T1010001000101, not fuzzy name alone. |
 | 07 | duplicate, not posted | A re-scan of 01: different bytes, same partner + number + issue date + total. Caught on the content key, so the API never saw it. |
-| 08 | needs_review | Printed account number struck through, `5 に変更` handwritten beside it. Recorded as an annotation with `applied: false`; no replacement account number is extracted, normalised or stored. This is the human-review boundary: a human must call the supplier. |
-| 09 | needs_review | Printed 134,088 + printed tax 13,408 = 147,496, but the total box says 147,497. `printed_total_inconsistent`; the API can only accept 147,496, so 147,497 is unpostable. Both reviewer outcomes are implemented and audited — approve a corrected amount (revalidated before posting, original kept on record) and return to supplier (nothing posted). In this run 09 was returned to supplier and left unposted; no human has approved it. |
+| 08 | needs_review | Printed account number struck through, `5 に変更` handwritten beside it. Recorded as an annotation with `applied: false`; no replacement account number is extracted, normalised or stored. The UI states that approval covers registration of the verified amounts only, does not validate or change payment details, and requires a typed reason ("bank change referred to payment team / …"); there is no tick box. This is the human-review boundary: a human must call the supplier. |
+| 09 | needs_review | Printed 134,088 + printed tax 13,408 = 147,496, but the total box says 147,497. `printed_total_inconsistent`; the API can only accept 147,496, so 147,497 is unpostable. The UI offers the corrected approval with the printed amount preserved beside it, and every check is re-run before any posting. What exists on record is a **rehearsal** (`dry_run=1, posted=0`, approved 147,496, printed 147,497) plus the earlier return-to-supplier row; a real corrected posting was proven only against a stub API in tests. Nothing was posted. |
 | 10 | blocked, not posted | 新星ロジスティクス株式会社 / T9090009000909 is not in the master. Identified, refused, nothing posted — no partner code was guessed. |
 | 11 | posted, ACC-0007 | 令和8年2月5日 and 令和8年3月31日 converted to 2026-02-05 / 2026-03-31; 113,700 + 11,370 = 125,070. |
 | 12 | posted, ACC-0008 | Discount line (△30,000) handled as printed: 540,000 + 54,000 = 594,000. |
 
-**Where the reviewer comes from.** The review command requires a reviewer string and a reason, and
-writes both, with a UTC timestamp, the original total and the approved total, into `reviews`. That
-string is **self-declared**: there is no authentication, no directory lookup and no UI session
-behind it, so it records who *claimed* the decision, not who made it. Real deployment needs an
-authenticated approver before this table can be treated as evidence.
+**Registration is not payment authorisation.** A posting registers the verified amounts in the
+accounting system. It does not authorise, schedule or change a payment, and the payload has no bank
+field: `build_payload` refuses any key containing bank/account/payee terms, and no screen accepts
+one. The two steps are separate on purpose, and the 08 screen says so in as many words.
+
+**Where the reviewer comes from.** The review form and the review command require a reviewer string
+and a reason, and write both, with a UTC timestamp, the original total and the approved total, into
+`reviews`. That string is **self-declared**: there is no authentication, no directory lookup and no
+session behind it, so it records who *claimed* the decision, not who made it. Real deployment needs
+an authenticated approver before this table can be treated as evidence.
+
+**Registered count, stated exactly.** The maximum this set can reach is **10 registered**: the 8
+already auto-posted, plus 09 after a corrected human approval, plus 08 after a human approval for
+registration only. If only one of 08/09 is approved the total is 9; if neither, it is 8. The other
+two files are never registered: 07 is a duplicate and 10 is blocked because the API's partner
+master is fixed. During this checkpoint the real API was **not** at 8: the deliberately restarted
+API from the previous checkpoint was empty (0 records, in-memory by design), and neither the batch
+nor the UI re-posted the 8 local postings to restore the count — that would have been automatic
+repair of a divergence. `reconcile` reports 0 in the API against 8 in the local audit trail and
+exits non-zero; that divergence is the evidence, not a bug to paper over. The 09 rehearsal posted
+nothing, so the API's real count is **0**, unchanged by this checkpoint.
 
 ## 7. Cost, limits, and risk in production
 
@@ -187,7 +235,9 @@ authenticated approver before this table can be treated as evidence.
 - **Processing time per invoice:** text PDF ≈ **0.1 s** end to end (about 5 ms to parse 26 lines;
   the rest is three small API calls); scan ≈ **5–7 s**, almost all of it the model call (5.6 s
   measured end to end on a single-page scan while choosing a model). The full 12-file batch, all
-  cache hits, runs in 2.2 s including interpreter start.
+  cache hits, runs in 2.2 s including interpreter start. Review UI: the queue renders in
+  **20–40 ms** and a document page in **40 ms** (local, no model call — it reads the stored
+  extraction).
 - **Where this breaks first:** skewed or photographed scans. Invoice 07 is such a scan: its first
   line's amount is displaced by the skew and the model returned it as a separate, description-less
   line, which `line_amounts` flags as a failure. It did not matter here because 07 is a duplicate,
@@ -195,7 +245,10 @@ authenticated approver before this table can be treated as evidence.
   human time. Second failure mode: a wrong total that still reconciles to the extracted lines
   (a misread digit read consistently) cannot be caught by arithmetic; only the supplier master,
   the duplicate key and a human can catch it. Third: the reviewer identity is self-declared, so the
-  audit trail proves *what* was decided, not *who* decided it.
+  audit trail proves *what* was decided, not *who* decided it. Fourth: the UI has no CSRF token and
+  no login; it binds to localhost and is single-operator by design. A real deployment needs SSO, a
+  CSRF token, and an approval permission — the transaction and audit code underneath does not
+  change, but none of that exists here.
 - **How you would find out if something was registered incorrectly:** `python -m app.cli reconcile`
   compares the local audit trail with `GET /invoices` and exits non-zero on any divergence; every
   posting row carries the exact payload that was sent and the API response; every held document
@@ -206,13 +259,14 @@ authenticated approver before this table can be treated as evidence.
 
 ## 8. What you would do with another 8 hours
 
-1. **Review UI with the evidence next to the decision** (deferred from this checkpoint). It is
-   first because 08 and 09 prove the queue is where the money is actually decided, and reviewing a
-   number without the bbox crop is how a human rubber-stamps a wrong total.
+1. **Authenticated review identity (SSO) and a CSRF token.** The UI records a typed name; that is
+   enough to prove the decision *was* made by a person at a time, not to prove *which* person. This
+   is first because it is the difference between an audit trail and a claim, and it is small: the
+   reviewer field becomes a session subject, the transaction and audit code stay as they are.
 2. **Deskew and per-page quality scoring before extraction**, so photographed invoices like 07 stop
    losing line amounts. Second because it converts a recurring review cost into an automatic pass,
    and the failing case is already measured.
-3. **Authenticated review identity plus an external reconciliation feed** (supplier statement or
-   bank debit) to catch the one class of error this design cannot: a digit misread consistently on
-   both the line and the total. Third because it is the only remaining hole, but it depends on
+3. **An external reconciliation feed** (supplier statement or bank debit) to catch the one class of
+   error this design cannot: a digit misread consistently on both the line and the total, and to
+   make the local/API divergence observable without an operator reading a report. It depends on
    systems outside this repository.

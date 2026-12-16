@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Invoice review{% endblock %}</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1c2430; --muted: #5d6b7a;
+    --line: #dfe4ea; --accent: #14548c; --amber: #8a5a00; --amber-bg: #fff4d6;
+    --red: #8c1d18; --red-bg: #fde8e6; --green: #14532d; --green-bg: #e3f5ea;
+    --grey: #3d4753; --grey-bg: #eceff2; --blue: #0b4f7a; --blue-bg: #e2f0fa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 -apple-system, "Segoe UI", "Noto Sans JP", Roboto, sans-serif; }
+  header.top { display: flex; align-items: baseline; gap: 18px; padding: 14px 22px;
+               background: #10243a; color: #fff; }
+  header.top h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header.top a { color: #cfe3f5; text-decoration: none; font-size: 14px; }
+  header.top .spacer { margin-left: auto; }
+  header.top .meta { font-size: 12.5px; color: #b9cde0; }
+  main { padding: 22px; max-width: 1500px; margin: 0 auto; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .06em;
+       color: var(--muted); margin: 0 0 8px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+           padding: 14px 16px; margin-bottom: 16px; }
+  .banner { border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 14px; }
+  .banner.warn { background: var(--amber-bg); color: var(--amber); border: 1px solid #f0d7a0; }
+  .banner.err { background: var(--red-bg); color: var(--red); border: 1px solid #f3c3bd; }
+  .banner.ok { background: var(--green-bg); color: var(--green); border: 1px solid #bfe3cd; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+           font-weight: 600; letter-spacing: .02em; }
+  .b-needs_review { background: var(--amber-bg); color: var(--amber); }
+  .b-blocked, .b-fail { background: var(--red-bg); color: var(--red); }
+  .b-duplicate, .b-rejected, .b-returned { background: var(--grey-bg); color: var(--grey); }
+  .b-posted, .b-pass { background: var(--green-bg); color: var(--green); }
+  .b-dry_run_approved, .b-warn { background: var(--blue-bg); color: var(--blue); }
+  .b-pending { background: var(--grey-bg); color: var(--grey); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  tr.clickable:hover { background: #f0f5fa; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12.5px; }
+  .grid { display: grid; grid-template-columns: minmax(320px, 44%) 1fr; gap: 18px; }
+  .doc { position: sticky; top: 12px; }
+  .doc img { width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  .kv { display: grid; grid-template-columns: 190px 1fr; gap: 2px 14px; font-size: 14px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; }
+  input[type=text], input[type=number], select, textarea {
+    width: 100%; padding: 7px 9px; border: 1px solid #c7d0d9; border-radius: 6px;
+    font: inherit; background: #fff; color: var(--ink);
+  }
+  textarea { min-height: 62px; resize: vertical; }
+  label { display: block; font-size: 12.5px; font-weight: 600; color: var(--muted);
+          margin: 10px 0 4px; }
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; }
+  button { font: inherit; border: 1px solid #c7d0d9; background: #fff; color: var(--ink);
+           padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff;
+                   font-weight: 600; }
+  button.danger { color: var(--red); border-color: #e2b5b0; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .kbd { border: 1px solid #c7d0d9; border-bottom-width: 2px; border-radius: 4px;
+         padding: 0 5px; font-size: 12px; font-family: ui-monospace, monospace; }
+  .checks td { font-size: 13.5px; }
+  .check-detail { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted);
+                  white-space: pre-wrap; word-break: break-word; }
+  .note { font-size: 13px; color: var(--muted); }
+  .money { font-variant-numeric: tabular-nums; }
+  .diff { font-weight: 600; }
+  .audit { border-top: 1px solid var(--line); padding: 10px 0 6px; }
+  .audit:first-of-type { border-top: 0; }
+  .audit-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap;
+                margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Invoice review</h1>
+  <a href="/">Queue</a>
+  <span class="spacer"></span>
+  {% if state %}
+    <span class="meta">
+      accounting API: {% if state.api_count is none %}unreachable{% else %}{{ state.api_count }} registered{% endif %}
+      &nbsp;·&nbsp; local audit trail: {{ state.local_count }} posted
+      {% if state.divergence %}&nbsp;·&nbsp;<strong>divergence reported, not repaired</strong>{% endif %}
+      &nbsp;·&nbsp; <span id="mode">{{ "DRY RUN" if dry_run else "LIVE POSTING" }}</span>
+    </span>
+  {% endif %}
+</header>
+<main>
+  {% block body %}{% endblock %}
+</main>
+<script>
+(function () {
+  function editable(el) {
+    if (!el) return false;
+    var t = (el.tagName || "").toLowerCase();
+    return t === "input" || t === "textarea" || t === "select" || el.isContentEditable;
+  }
+  var prev = document.body.dataset.prev;
+  var next = document.body.dataset.next;
+  document.addEventListener("keydown", function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (editable(e.target)) return;          // typing wins over hotkeys
+    var key = e.key;
+    if (key === "j" && next) { window.location = next; }
+    else if (key === "k" && prev) { window.location = prev; }
+    else if (key === "a") {
+      var f = document.getElementById("approve-form");
+      if (!f) return;
+      var reason = f.querySelector('[name="reason"]');
+      if (reason && !reason.value.trim()) { reason.focus(); return; }  // never post blind
+      submitOnce(f);
+    }
+    else if (key === "r") {
+      var r = document.getElementById("reject-form");
+      if (r) { r.querySelector('[name="reason"]').focus(); }
+    }
+  });
+
+  window.submitOnce = function (form) {
+    if (form.dataset.busy === "1") return false;
+    form.dataset.busy = "1";
+    form.querySelectorAll("button").forEach(function (b) { b.disabled = true; });
+    return true;
+  };
+
+  document.querySelectorAll("form[data-once]").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      if (!window.submitOnce(form)) { e.preventDefault(); }
+    });
+  });
+
+  var amount = document.getElementById("approved-total");
+  var preview = document.getElementById("amount-preview");
+  if (amount && preview) {
+    var printed = amount.dataset.printed;
+    var render = function () {
+      var v = amount.value.trim();
+      if (!v) { preview.textContent = "registering the printed total " + printed; return; }
+      var n = v.replace(/,/g, "");
+      preview.textContent = (n === printed)
+        ? "unchanged from the printed total"
+        : "corrected: printed " + printed + " → registering " + v;
+    };
+    amount.addEventListener("input", render);
+    render();
+  }
+})();
+</script>
+</body>
+</html>
