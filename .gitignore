@@ -21,6 +21,8 @@ out/*
 !out/report_checkpoint_d.md
 !out/screenshots/
 !out/screenshots/*.png
+!out/evidence_c_d/
+!out/evidence_c_d/**
 
 # llm_cache/ IS committed on purpose: it lets the demo run in replay mode
 # with no API key. Do not add it here.
