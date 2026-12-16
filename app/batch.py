@@ -14,8 +14,8 @@ import httpx
 from .config import ROOT, settings
 from .pipeline import analyse_file, file_sha256
 from .post import build_payload, submit
-from .state import (all_postings, connect, get_posting, record_document,
-                    record_posting)
+from .state import (all_postings, connect, ensure_task, get_posting,
+                    record_document, record_posting)
 from .validate import registered_invoices
 
 
@@ -98,6 +98,7 @@ def run_batch(paths: list[Path], model: str | None = None, post: bool = True,
         elif decision["state"] == "duplicate":
             row["action"] = "duplicate"
         elif decision["state"] == "needs_review":
+            ensure_task(conn, path.name)
             row["action"] = "queued_review"
         elif decision["state"] == "already_posted":
             in_api = bool(prior) and (prior["partner_code"], prior["invoice_number"]) in api_keys

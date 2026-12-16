@@ -443,6 +443,41 @@ def test_review_state_is_never_posted_by_the_batch(tmp_path, monkeypatch):
     assert rows[0]["action"] == "queued_review"
 
 
+def test_batch_creates_review_task_only_for_needs_review(tmp_path, monkeypatch):
+    import app.batch as batch
+
+    states = {
+        "invoice_01.pdf": ("approved", True, []),
+        "invoice_07.jpg": ("duplicate", False, ["duplicate_invoice"]),
+        "invoice_08.jpg": ("needs_review", False, ["suspicious_note"]),
+        "invoice_09.pdf": ("needs_review", False, ["printed_total_inconsistent"]),
+        "invoice_10.jpg": ("blocked", False, ["partner_not_in_master"]),
+    }
+
+    def fake_analyse(path, *a, **k):
+        res = _approved_result()
+        st, auto_post, reasons = states[path.name]
+        res["content_key"] = f"key-{path.name}"
+        res["decision"] = {"state": st, "auto_post": auto_post,
+                           "reasons": reasons, "detail": {}}
+        return res
+
+    monkeypatch.setattr(batch, "analyse_file", fake_analyse)
+    monkeypatch.setattr(batch, "api_invoices", lambda: [])
+    db_path = tmp_path / "b.db"
+    batch.run_batch([INVOICES / name for name in states], post=False, db_path=db_path)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    tasks = [dict(r) for r in conn.execute(
+        "SELECT file, state FROM review_tasks ORDER BY file")]
+    conn.close()
+    assert tasks == [
+        {"file": "invoice_08.jpg", "state": "pending"},
+        {"file": "invoice_09.pdf", "state": "pending"},
+    ]
+
+
 # ------------------------------------------------------------- held-out case
 def test_held_out_synthetic_invoice_with_a_discount_and_mixed_rates():
     """Not one of the twelve fixtures: 8% goods, 10% service, one negative line."""
