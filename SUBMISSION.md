@@ -15,7 +15,7 @@
   the whole batch reproduces with no API key. `LLM_MODE=live` needs `GEMINI_API_KEY` in `.env`.
   The UI is dry-run by default (`UI_DRY_RUN=1`): validations and audit rows are real, nothing is
   posted. Set `UI_DRY_RUN=0` to let an approval reach `POST /invoices`.
-  Tests: `python -m pytest -q` (78 tests, no network, no model calls).
+  Tests: `.venv/bin/python -m pytest -q` (78 tests, no network, no model calls).
 
 ## 1. Understanding the request
 
@@ -73,7 +73,7 @@ valid shape (scans). Everything else is a review case or a refusal — never a g
    reviewer name, timestamp and reason. The page renders the stored extraction as-is, so the UI
    cannot drift from what the gate decided, and every action goes back through the same reviewer
    code path (revalidation, claim, audit) rather than reimplementing it in the browser.
-9. 78 tests (`python -m pytest -q`): the review-UI cases the brief names (approve, reject, return,
+9. 78 tests (`.venv/bin/python -m pytest -q`): the review-UI cases the brief names (approve, reject, return,
    invalid money edit, failed re-validation, double click, two simultaneous approvals) plus
    reconciliation, both rounding cases, duplicate-by-content, idempotent re-runs, batch
    `review_tasks` creation for `needs_review` only, API 409/422 mapping, budget and replay guards,
