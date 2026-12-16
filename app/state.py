@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,7 +39,8 @@ CREATE TABLE IF NOT EXISTS postings (
     partner_code     TEXT NOT NULL,
     invoice_number   TEXT NOT NULL,
     accounting_id    TEXT,
-    status           TEXT NOT NULL,        -- posted | rejected_duplicate | rejected_other | conflict
+    status           TEXT NOT NULL,        -- posted | rejected_duplicate | rejected_other
+                                           --        | uncertain | not_posted
     http_status      INTEGER,
     payload          TEXT NOT NULL,
     response         TEXT,
@@ -57,12 +59,15 @@ CREATE TABLE IF NOT EXISTS reviews (
     posted           INTEGER NOT NULL DEFAULT 0,
     dry_run          INTEGER NOT NULL DEFAULT 0,
     accounting_id    TEXT,
+    outcome          TEXT,                 -- posted | conflict | failed | uncertain | ...
+    outcome_detail   TEXT,
     created_at       TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS review_tasks (
     file             TEXT PRIMARY KEY,
     state            TEXT NOT NULL,        -- pending | approving | posted | dry_run_approved
-                                           --        | rejected | returned
+                                           --        | rejected | returned | conflict
+                                           --        | failed | uncertain
     reviewer         TEXT,
     reason           TEXT,
     accounting_id    TEXT,
@@ -89,6 +94,9 @@ MIGRATIONS = (
     ("documents", "result_json", "TEXT"),
     ("reviews", "reason_code", "TEXT"),
     ("reviews", "dry_run", "INTEGER NOT NULL DEFAULT 0"),
+    ("reviews", "outcome", "TEXT"),
+    ("reviews", "outcome_detail", "TEXT"),
+    ("review_tasks", "approved_total", "INTEGER"),
 )
 
 
@@ -147,6 +155,45 @@ def get_posting(conn: sqlite3.Connection, content_key: str) -> dict | None:
     return dict(row) if row else None
 
 
+def claim_posting_attempt(conn: sqlite3.Connection, *, content_key: str, file: str,
+                          partner_code: str, invoice_number: str, payload: dict,
+                          commit: bool = True) -> tuple[bool, dict | None]:
+    """Persist an ambiguous posting attempt *before* calling POST /invoices.
+
+    This is the single durable claim used by both batch and human review. The
+    caller must run it inside a write transaction (BEGIN IMMEDIATE) so two
+    concurrent attempts on the same content_key serialize: the winner inserts
+    an `uncertain` row with the exact effective payload, and the loser sees it.
+
+    Existing `uncertain` (in-flight/recovery-needed) or `posted` rows are never
+    overwritten and return (False, prior). Confirmed rejections may be replaced
+    by a fresh attempt. If the API accepts the invoice but the local result
+    transaction then fails, this row keeps the partner, invoice number and
+    payload (including any approved total) so reconciliation can confirm it
+    through GET /invoices without re-posting.
+    """
+    row = conn.execute("SELECT * FROM postings WHERE content_key = ?",
+                       (content_key,)).fetchone()
+    prior = dict(row) if row else None
+    if prior and prior["status"] in ("uncertain", "posted"):
+        return False, prior
+    conn.execute(
+        """INSERT INTO postings (content_key, file, partner_code, invoice_number,
+                                 accounting_id, status, http_status, payload, response, posted_at)
+           VALUES (?,?,?,?,NULL,'uncertain',NULL,?,NULL,?)
+           ON CONFLICT(content_key) DO UPDATE SET
+             file=excluded.file, partner_code=excluded.partner_code,
+             invoice_number=excluded.invoice_number, accounting_id=NULL,
+             status='uncertain', http_status=NULL, payload=excluded.payload,
+             response=NULL, posted_at=excluded.posted_at""",
+        (content_key, file, partner_code, invoice_number,
+         json.dumps(payload, ensure_ascii=False), now()),
+    )
+    if commit:
+        conn.commit()
+    return True, prior
+
+
 def record_posting(conn: sqlite3.Connection, *, content_key: str, file: str,
                    partner_code: str, invoice_number: str, accounting_id: str | None,
                    status: str, http_status: int | None, payload: dict,
@@ -167,23 +214,57 @@ def record_posting(conn: sqlite3.Connection, *, content_key: str, file: str,
         conn.commit()
 
 
+@contextmanager
+def write_tx(conn: sqlite3.Connection):
+    """BEGIN IMMEDIATE ... COMMIT/ROLLBACK for cross-process serialization."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def tx_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
+    conn = connect(db_path)
+    conn.isolation_level = None      # we drive BEGIN/COMMIT ourselves
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
 def record_review(conn: sqlite3.Connection, *, file: str, action: str, reviewer: str,
                   reason: str, original_total: int | None, approved_total: int | None,
                   revalidation: dict, posted: bool, accounting_id: str | None,
                   reason_code: str | None = None, dry_run: bool = False,
+                  outcome: str | None = None, outcome_detail: str | None = None,
                   commit: bool = True) -> int:
     cur = conn.execute(
         """INSERT INTO reviews (file, action, reviewer, reason, reason_code, original_total,
                                 approved_total, revalidation, posted, dry_run, accounting_id,
-                                created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                outcome, outcome_detail, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (file, action, reviewer, reason, reason_code, original_total, approved_total,
          json.dumps(revalidation, ensure_ascii=False), int(posted), int(dry_run),
-         accounting_id, now()),
+         accounting_id, outcome, outcome_detail, now()),
     )
     if commit:
         conn.commit()
     return int(cur.lastrowid)
+
+
+def update_review_outcome(conn: sqlite3.Connection, *, review_id: int, posted: bool,
+                          accounting_id: str | None, outcome: str,
+                          outcome_detail: str | None, commit: bool = True) -> None:
+    """Finalize the pre-POST review row in the same transaction as the posting."""
+    conn.execute(
+        "UPDATE reviews SET posted = ?, accounting_id = ?, outcome = ?, "
+        "outcome_detail = ? WHERE id = ?",
+        (int(posted), accounting_id, outcome, outcome_detail, review_id),
+    )
+    if commit:
+        conn.commit()
 
 
 # ------------------------------------------------------------------ review tasks
@@ -260,13 +341,15 @@ def all_documents(conn: sqlite3.Connection) -> list[dict]:
     return [dict(r) for r in conn.execute("SELECT * FROM documents ORDER BY file")]
 
 
-def record_audit(conn: sqlite3.Connection, action: str, detail: str) -> int:
+def record_audit(conn: sqlite3.Connection, action: str, detail: str,
+                 commit: bool = True) -> int:
     """Append-only: nothing in the pipeline updates or deletes these rows."""
     cur = conn.execute(
         "INSERT INTO audit_log (action, detail, created_at) VALUES (?,?,?)",
         (action, detail, now()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(cur.lastrowid)
 
 

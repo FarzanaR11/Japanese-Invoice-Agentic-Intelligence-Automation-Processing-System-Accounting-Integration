@@ -19,6 +19,8 @@ CATEGORY = {
     "duplicate": "duplicate",
     "blocked": "blocked",
     "failed": "failed_or_uncertain",
+    "uncertain": "failed_or_uncertain",
+    "error": "failed_or_uncertain",
     "local_ahead_of_api": "failed_or_uncertain",
     "approved_not_posted": "failed_or_uncertain",
 }
@@ -134,13 +136,26 @@ def cmd_reconcile(args) -> int:
 
 
 def cmd_review(args) -> int:
-    from .review import ReviewRequest, decide_review
+    from .review import INVOICE_DIR, ReviewError, ReviewRequest, decide_review
 
-    result = analyse_file(args.path)
-    req = ReviewRequest(file=Path(args.path).name, action=args.action,
-                        reviewer=args.reviewer, reason=args.reason,
-                        approved_total=args.amount)
-    out = decide_review(result, req, dry_run=not args.apply, db_path=args.db)
+    path = Path(args.path)
+    try:
+        if path.resolve().parent != INVOICE_DIR.resolve():
+            raise ReviewError(f"{args.path!r} is not in the invoice input set")
+        result = analyse_file(path)
+        req = ReviewRequest(file=path.name, action=args.action,
+                            reviewer=args.reviewer, reason=args.reason,
+                            approved_total=args.amount)
+        out = decide_review(result, req, dry_run=not args.apply, db_path=args.db)
+    except ReviewError as exc:
+        print(json.dumps({"success": False, "file": path.name,
+                          "action": getattr(args, "action", None),
+                          "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    if out.get("error"):
+        print(json.dumps({"success": False, **out}, ensure_ascii=False, indent=2,
+                         default=str))
+        return 2
     print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
     return 0
 

@@ -14,9 +14,18 @@ import httpx
 from .config import ROOT, settings
 from .pipeline import analyse_file, file_sha256
 from .post import build_payload, submit
-from .state import (all_postings, connect, ensure_task, get_posting,
-                    record_document, record_posting)
+from .review import (auto_post_authorized, posting_status_for, submit_outcome)
+from .state import (all_postings, claim_posting_attempt, connect, ensure_task,
+                    get_posting, record_document, record_posting, tx_connection,
+                    write_tx)
 from .validate import registered_invoices
+
+BATCH_ACTION_FOR_OUTCOME = {
+    "posted": "posted",
+    "conflict": "duplicate",
+    "failed": "failed",
+    "uncertain": "uncertain",
+}
 
 
 def local_records_as_api_shape(conn) -> list[dict]:
@@ -45,6 +54,111 @@ def api_invoices() -> list[dict]:
     return registered_invoices()
 
 
+def _base_row(path: Path) -> dict:
+    return {
+        "file": path.name,
+        "file_sha256": None,
+        "content_key": None,
+        "partner_code": None,
+        "invoice_number": None,
+        "issue_date": None,
+        "total_amount": None,
+        "state": None,
+        "reasons": [],
+        "action": None,
+        "http_status": None,
+        "accounting_id": None,
+        "notes": [],
+        "annotations": None,
+        "detail": {},
+    }
+
+
+def _post_batch_invoice(db_path: str | Path | None, path: Path, key: str,
+                        payload: dict, row: dict, api_keys: set[tuple]) -> None:
+    """Claim and POST one batch-approved invoice through the shared protocol.
+
+    The shared pre-POST claim serializes with human review and other batch
+    runs. An uncertain attempt is never re-posted; reconciliation only reads
+    GET /invoices. API/network failures are classified, not raised, so one
+    invoice cannot abort and hide the rest of the batch.
+    """
+    try:
+        tx = tx_connection(db_path)
+        try:
+            with write_tx(tx):
+                claimed, prior = claim_posting_attempt(
+                    tx, content_key=key, file=path.name,
+                    partner_code=payload["partner_code"],
+                    invoice_number=payload["invoice_number"],
+                    payload=payload, commit=False)
+        finally:
+            tx.close()
+    except Exception as exc:                     # durable claim failed: no POST
+        row["action"] = "error"
+        row["notes"].append(f"posting attempt could not be recorded; not posted: "
+                            f"{type(exc).__name__}: {exc}")
+        return
+
+    if not claimed:
+        prior = prior or {}
+        status = prior.get("status")
+        if status == "posted":
+            if (prior["partner_code"], prior["invoice_number"]) in api_keys:
+                row["action"] = "already_posted"
+                row["accounting_id"] = prior.get("accounting_id")
+                row["notes"].append("idempotent skip: local posting and API record both exist")
+            else:
+                row["action"] = "local_ahead_of_api"
+                row["accounting_id"] = prior.get("accounting_id")
+                row["notes"].append("NOT re-posted: local audit trail says posted, API has no "
+                                    "record. Needs an operator; not repaired automatically.")
+        elif status == "uncertain":
+            row["action"] = "uncertain"
+            row["http_status"] = prior.get("http_status")
+            row["accounting_id"] = None
+            row["notes"].append("NOT re-posted: an earlier posting attempt for this invoice is "
+                                "uncertain. Reconcile via GET /invoices before any retry.")
+        else:
+            row["action"] = "failed"
+            row["notes"].append(f"NOT re-posted: existing posting status {status!r} blocks a "
+                                f"new attempt")
+        return
+
+    outcome = submit_outcome(payload, submit_fn=submit)
+    posting_status = posting_status_for(outcome["outcome"])
+    try:
+        tx = tx_connection(db_path)
+        try:
+            with write_tx(tx):
+                record_posting(
+                    tx, content_key=key, file=path.name,
+                    partner_code=payload["partner_code"],
+                    invoice_number=payload["invoice_number"],
+                    accounting_id=outcome["accounting_id"],
+                    status=posting_status, http_status=outcome["http_status"],
+                    payload=payload, response=outcome["response"], commit=False)
+        finally:
+            tx.close()
+    except Exception as exc:                     # pre-POST uncertain row is intact
+        row["action"] = "uncertain"
+        row["http_status"] = outcome["http_status"]
+        row["accounting_id"] = None
+        row["notes"].append(
+            f"API outcome {outcome['outcome']!r} could not be persisted locally "
+            f"({type(exc).__name__}: {exc}); not reported as posted. Reconcile via "
+            f"GET /invoices.")
+        if outcome.get("error"):
+            row["notes"].append(str(outcome["error"]))
+        return
+
+    row["http_status"] = outcome["http_status"]
+    row["accounting_id"] = outcome["accounting_id"]
+    row["action"] = BATCH_ACTION_FOR_OUTCOME[outcome["outcome"]]
+    if outcome.get("error"):
+        row["notes"].append(str(outcome["error"]))
+
+
 def run_batch(paths: list[Path], model: str | None = None, post: bool = True,
               db_path: str | Path | None = None) -> list[dict]:
     conn = connect(db_path)
@@ -54,110 +168,90 @@ def run_batch(paths: list[Path], model: str | None = None, post: bool = True,
     own_snapshot = {p["content_key"]: p["file"] for p in all_postings(conn)
                     if p["status"] == "posted"}
 
-    for path in paths:
-        api = api_invoices()
-        registered = _merge_registered(api, local_records_as_api_shape(conn))
-        result = analyse_file(path, model=model, registered=registered,
-                              own_postings=own_snapshot)
+    try:
+        for path in paths:
+            row = _base_row(path)
+            try:
+                api = api_invoices()
+                registered = _merge_registered(api, local_records_as_api_shape(conn))
+                result = analyse_file(path, model=model, registered=registered,
+                                      own_postings=own_snapshot)
 
-        ex = result["extraction"]
-        decision = result["decision"]
-        key = result["content_key"]
-        row = {
-            "file": path.name,
-            "file_sha256": file_sha256(path),
-            "content_key": key,
-            "partner_code": result["partner_match"]["partner_code"],
-            "invoice_number": ex["invoice_number"],
-            "issue_date": ex["issue_date"],
-            "total_amount": ex["total_amount"],
-            "state": decision["state"],
-            "reasons": decision["reasons"],
-            "action": None,
-            "http_status": None,
-            "accounting_id": None,
-            "notes": [],
-            "annotations": result["annotations"],
-            "detail": decision.get("detail", {}),
-        }
+                ex = result["extraction"]
+                decision = result["decision"]
+                key = result["content_key"]
+                row.update({
+                    "file_sha256": file_sha256(path),
+                    "content_key": key,
+                    "partner_code": result["partner_match"]["partner_code"],
+                    "invoice_number": ex["invoice_number"],
+                    "issue_date": ex["issue_date"],
+                    "total_amount": ex["total_amount"],
+                    "state": decision["state"],
+                    "reasons": decision["reasons"],
+                    "annotations": result["annotations"],
+                    "detail": decision.get("detail", {}),
+                })
 
-        record_document(
-            conn, file=path.name, file_sha256=row["file_sha256"],
-            partner_code=row["partner_code"], invoice_number=row["invoice_number"],
-            issue_date=row["issue_date"], total_amount=row["total_amount"],
-            content_key=key, extraction_method=ex["extraction_method"],
-            state=decision["state"], reasons=decision["reasons"], decision=decision,
-            result=result,
-        )
+                record_document(
+                    conn, file=path.name, file_sha256=row["file_sha256"],
+                    partner_code=row["partner_code"], invoice_number=row["invoice_number"],
+                    issue_date=row["issue_date"], total_amount=row["total_amount"],
+                    content_key=key, extraction_method=ex["extraction_method"],
+                    state=decision["state"], reasons=decision["reasons"], decision=decision,
+                    result=result,
+                )
 
-        prior = get_posting(conn, key)
-        api_keys = {(r["partner_code"], r["invoice_number"]) for r in api}
+                prior = get_posting(conn, key)
+                api_keys = {(r["partner_code"], r["invoice_number"]) for r in api}
 
-        if decision["state"] == "blocked":
-            row["action"] = "blocked"
-        elif decision["state"] == "duplicate":
-            row["action"] = "duplicate"
-        elif decision["state"] == "needs_review":
-            ensure_task(conn, path.name)
-            row["action"] = "queued_review"
-        elif decision["state"] == "already_posted":
-            in_api = bool(prior) and (prior["partner_code"], prior["invoice_number"]) in api_keys
-            if in_api:
-                row["action"] = "already_posted"
-                row["accounting_id"] = prior["accounting_id"]
-                row["notes"].append("idempotent skip: local posting and API record both exist")
-            else:
-                row["action"] = "local_ahead_of_api"
-                row["reasons"] = ["local_ahead_of_api"]
-                row["accounting_id"] = prior["accounting_id"] if prior else None
-                row["notes"].append("NOT re-posted: local audit trail says posted, API has no "
-                                    "record. Needs an operator; not repaired automatically.")
-        elif prior and prior["status"] == "posted":
-            if (prior["partner_code"], prior["invoice_number"]) in api_keys:
-                row["action"] = "already_posted"
-                row["accounting_id"] = prior["accounting_id"]
-                row["notes"].append("idempotent skip: local posting and API record both exist")
-            else:
-                row["action"] = "local_ahead_of_api"
-                row["accounting_id"] = prior["accounting_id"]
-                row["notes"].append("NOT re-posted: local audit trail says posted, API has no "
-                                    "record. Needs an operator; not repaired automatically.")
-        elif not post:
-            row["action"] = "approved_not_posted"
-        else:
-            payload, notes = build_payload(result)
-            row["notes"].extend(notes)
-            status, body = submit(payload)
-            row["http_status"] = status
-            if status in (200, 201) and body.get("success"):
-                rec = body["data"]
-                row["action"] = "posted"
-                row["accounting_id"] = rec["accounting_id"]
-                record_posting(conn, content_key=key, file=path.name,
-                               partner_code=payload["partner_code"],
-                               invoice_number=payload["invoice_number"],
-                               accounting_id=rec["accounting_id"], status="posted",
-                               http_status=status, payload=payload, response=body)
-            elif status == 409:
-                row["action"] = "duplicate"
-                row["notes"].append(f"API refused as duplicate: {body.get('error')}")
-                record_posting(conn, content_key=key, file=path.name,
-                               partner_code=payload["partner_code"],
-                               invoice_number=payload["invoice_number"],
-                               accounting_id=body.get("error", {}).get("details", {})
-                                                    .get("accounting_id"),
-                               status="rejected_duplicate", http_status=status,
-                               payload=payload, response=body)
-            else:
-                row["action"] = "failed"
-                row["notes"].append(f"HTTP {status}: {body.get('error')}")
-                record_posting(conn, content_key=key, file=path.name,
-                               partner_code=payload["partner_code"],
-                               invoice_number=payload["invoice_number"],
-                               accounting_id=None, status="rejected_other",
-                               http_status=status, payload=payload, response=body)
-
-        rows.append(row)
+                if decision["state"] == "blocked":
+                    row["action"] = "blocked"
+                elif decision["state"] == "duplicate":
+                    row["action"] = "duplicate"
+                elif decision["state"] == "needs_review":
+                    ensure_task(conn, path.name)
+                    row["action"] = "queued_review"
+                elif decision["state"] == "already_posted":
+                    in_api = (bool(prior)
+                              and (prior["partner_code"], prior["invoice_number"]) in api_keys)
+                    if in_api:
+                        row["action"] = "already_posted"
+                        row["accounting_id"] = prior["accounting_id"]
+                        row["notes"].append("idempotent skip: local posting and API record both exist")
+                    else:
+                        row["action"] = "local_ahead_of_api"
+                        row["reasons"] = ["local_ahead_of_api"]
+                        row["accounting_id"] = prior["accounting_id"] if prior else None
+                        row["notes"].append("NOT re-posted: local audit trail says posted, API has no "
+                                            "record. Needs an operator; not repaired automatically.")
+                elif prior and prior["status"] == "posted":
+                    if (prior["partner_code"], prior["invoice_number"]) in api_keys:
+                        row["action"] = "already_posted"
+                        row["accounting_id"] = prior["accounting_id"]
+                        row["notes"].append("idempotent skip: local posting and API record both exist")
+                    else:
+                        row["action"] = "local_ahead_of_api"
+                        row["accounting_id"] = prior["accounting_id"]
+                        row["notes"].append("NOT re-posted: local audit trail says posted, API has no "
+                                            "record. Needs an operator; not repaired automatically.")
+                elif not post:
+                    row["action"] = "approved_not_posted"
+                elif not auto_post_authorized(result):
+                    row["action"] = "approved_not_posted"
+                    row["notes"].append("NOT posted: decision is not an approved decision "
+                                        "with auto_post=true")
+                else:
+                    payload, notes = build_payload(result)
+                    row["notes"].extend(notes)
+                    _post_batch_invoice(db_path, path, key, payload, row, api_keys)
+            except Exception as exc:             # one invoice cannot abort the rest
+                if row["action"] is None:
+                    row["action"] = "error"
+                row["notes"].append(f"invoice not completed: {type(exc).__name__}: {exc}")
+            rows.append(row)
+    finally:
+        conn.close()
     return rows
 
 

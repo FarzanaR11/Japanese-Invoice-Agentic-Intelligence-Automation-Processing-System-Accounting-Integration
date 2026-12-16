@@ -42,6 +42,8 @@
             <span class="badge b-{{ r.task_state or 'pending' }}">{{ r.task_state or "pending" }}</span>
             {% if r.task_reviewer %}<div class="small muted">{{ r.task_reviewer }}
               {% if r.task_at %}· {{ r.task_at }}{% endif %}</div>{% endif %}
+          {% elif r.posting_status == "uncertain" %}
+            <span class="badge b-uncertain">posting uncertain</span>
           {% else %}<span class="muted">—</span>{% endif %}
         </td>
         <td class="small">{{ r.reasons | join(", ") }}</td>

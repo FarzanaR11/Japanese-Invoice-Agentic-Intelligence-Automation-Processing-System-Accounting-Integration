@@ -2,7 +2,7 @@
 
 - Name: Farzana Rahman
 - Submission date (YYYY-MM-DD): 2026-12-16
-- Hours actually spent: <HOURS>
+- Hours actually spent: 6 hours
 - Repository / how to run it: this directory. `.venv/bin/python -m app.cli up` (or
   `python -m app.cli up`) starts the accounting API (port 8080) and review UI (port 8000) if
   needed, runs the 12-invoice batch in `replay` mode, and compares local state with the API.
@@ -15,7 +15,8 @@
   the whole batch reproduces with no API key. `LLM_MODE=live` needs `GEMINI_API_KEY` in `.env`.
   The UI is dry-run by default (`UI_DRY_RUN=1`): validations and audit rows are real, nothing is
   posted. Set `UI_DRY_RUN=0` to let an approval reach `POST /invoices`.
-  Tests: `.venv/bin/python -m pytest -q` (78 tests, no network, no model calls).
+  Tests: `.venv/bin/python -m pytest -q` (final verified count: **139 passed, 1 warning**,
+  offline — no network, no model calls; browser QA is separate manual verification).
 
 ## 1. Understanding the request
 
@@ -68,17 +69,19 @@ valid shape (scans). Everything else is a review case or a refusal — never a g
 8. Review UI: one server-rendered FastAPI page per document, vanilla JS, no build step. The invoice
    image sits beside the extracted fields, the failed checks with expected vs received values, and
    the decision reason. Actions are Approve & post, Reject (reason code), Return to supplier and
-   Save & next; `j`/`k`/`a`/`r` navigate, and hotkeys are disabled while focus is in an input,
-   textarea or select. A money edit requires a reason, shows printed vs corrected, and logs the
+   Save & next. A money edit requires a reason, shows printed vs corrected, and logs the
    reviewer name, timestamp and reason. The page renders the stored extraction as-is, so the UI
    cannot drift from what the gate decided, and every action goes back through the same reviewer
    code path (revalidation, claim, audit) rather than reimplementing it in the browser.
-9. 78 tests (`.venv/bin/python -m pytest -q`): the review-UI cases the brief names (approve, reject, return,
-   invalid money edit, failed re-validation, double click, two simultaneous approvals) plus
-   reconciliation, both rounding cases, duplicate-by-content, idempotent re-runs, batch
-   `review_tasks` creation for `needs_review` only, API 409/422 mapping, budget and replay guards,
-   negative controls, a synthetic held-out arithmetic test (no new vision call), and one stub-API
-   write-path test each for 08 and 09.
+9. 139 tests in the final offline suite (**139 passed, 1 warning**; `.venv/bin/python -m pytest -q`):
+   the automated review-UI cases the brief names (approve, reject, return, invalid money edit,
+   failed re-validation, double click, two simultaneous approvals) plus reconciliation, both
+   rounding cases, duplicate-by-content, idempotent re-runs, batch `review_tasks` creation for
+   `needs_review` only, API error mapping and crash-recovery reconciliation, budget and replay
+   guards, negative controls, a synthetic held-out arithmetic test (no new vision call), one
+   stub-API write-path test each for 08 and 09, 17 mocked provider-fallback tests, and 19 mocked
+   batch-safety tests (uncertain outcomes, reconciliation, atomic claims, partial completion).
+   Browser QA is a separate manual pass (Section 5).
 
 **What you left out, and why**
 
@@ -124,6 +127,17 @@ file ──classify──┬─ text layer ──► deterministic parser (0 mod
   I would still have to write the same reconciliation gate). `gemini-3.5-flash-lite` is what the
   iteration ran on: cheap, fast, and good enough on clean scans. `gemini-3.6-flash` is reserved for
   one final-quality pass and is not used by the batch, the CLI or the tests.
+- **Provider configuration and fallback.** Gemini remains primary (`GEMINI_MODEL`, default
+  `gemini-3.5-flash-lite`, sent to `v1beta/models/{model}:generateContent` with `GEMINI_API_KEY`).
+  On transient provider failures only — HTTP 429, 5xx, timeout or connection error — the pipeline
+  makes at most one fallback attempt through OpenRouter using dedicated `OPENROUTER_API_KEY` and
+  the free vision model `google/gemma-4-31b-it:free` (override with `OPENROUTER_MODEL`, which must
+  end in `:free`; paid models are rejected). HTTP 400/401/403/404, malformed responses, invalid
+  invoice data and deterministic validation/reconciliation failures never fall back. Provider and
+  model are recorded per extraction page; if both providers fail the invoice is held as
+  `extraction_failed` for human review and never posted. A live text-only OpenRouter check on
+  2026-12-16 authenticated successfully but returned HTTP 429 (temporary upstream rate limit on
+  the free model); live invoice-image fallback has been verified only with mocked tests, not live.
 - **The model transcribes, the code decides.** The prompt forbids arithmetic ("do not calculate,
   correct, round or reconcile"), and the response schema has no computed fields. All money checks
   are integer arithmetic in Python against the API's floor rule.
@@ -158,28 +172,49 @@ summary.
 
 **How you verified the output**
 
-- Opened all eight posted invoices and compared the extracted total, subtotal, tax and supplier
-  against the paper, line by line, at 3× zoom. That is how 09's 1-yen gap was caught, and how the
-  handwritten annotation on 08 was found.
-- Re-derived every posted total by hand across all 8 posted invoices (01, 02, 03, 04, 05, 06, 11,
-  12): 304,000 + 30,400 = 334,400 (01); 1,419,080 + 141,908 = 1,560,988 (02); 75,840 + 6,067 and
-  39,500 + 3,950 = 125,357 (03); 219,000 + 21,900 = 240,900 (04); 397,000 + 39,700 = 436,700 (05);
-  93,000 + 9,300 = 102,300 (06); 113,700 + 11,370 = 125,070 (11); 540,000 + 54,000 = 594,000 (12).
-- Trusted the API as the oracle: read `_check_shape` and `_check_business_rules` before writing the
-  payload builder, and mapped 409 and 422 to different outcomes with tests.
-- Negative controls: corrupting one line amount on `invoice_01.pdf` (`150,900`) causes four checks
-  (`line_math`, `subtotal`, `tax`, `total`) to fail; deleting a line amount fails `line_amounts`
-  instead of crashing; and a review approval of `147,500` on `invoice_09.pdf` is refused by
-  revalidation.
-- Held-out verification: tested with a synthetic arithmetic invoice (mixed 8% and 10% tax rates plus
-  a negative discount line); no new vision model run was made in order to respect the call budget.
-- Re-ran the batch with the cache in `replay` mode: 0 model calls, 0 new postings, identical
-  accounting IDs.
-- Drove the real UI in a real browser (headless Chrome against `python -m app.cli ui`), not only
-  through the test client, and read the rendered pages: queue, 08's annotation panel, 09 before and
-  after the rehearsal. The screenshots in `out/screenshots/` are those captures. Two things were
-  fixed by looking at them rather than at the tests: the audit table was unreadable when a reason
-  was long, and the form lost the rehearsed values after a dry run.
+Verification has two distinct layers, kept separate here so the counts are not conflated:
+
+- **Final automated checkpoint:** the final verified pytest run was 139 tests (**139 passed,
+  1 warning**) with `.venv/bin/python -m pytest -q`, run offline with no network or model calls
+  (the warning is the pre-existing Starlette/httpx deprecation warning). Those tests cover the
+  automated review-UI cases the brief names, reconciliation, both rounding cases,
+  duplicate-by-content, idempotent re-runs, batch `review_tasks` creation, batch/human posting
+  error mapping and crash recovery, budget and replay guards, negative controls, a synthetic
+  held-out arithmetic test (no new vision call), one stub-API write-path test each for 08 and 09,
+  17 mocked provider-fallback tests, and 19 mocked batch-safety tests. The provider-fallback
+  tests mock both providers for Gemini success, transient failures → OpenRouter success,
+  non-fallback 4xx, both-failure safe review, text/image paths, invalid fallback data and paid
+  model rejection; live invoice-image fallback was not verified live (the one live text-only
+  OpenRouter check authenticated but returned HTTP 429 upstream rate limit).
+- **Separate manual browser QA:** I drove the running UI in headless Chrome against
+  `python -m app.cli ui` and read the rendered pages: queue, 08's annotation panel, 09 before
+  and after the rehearsal, and later the approved states. Screenshots are in `out/screenshots/`
+  (including the browser-QA pass in `out/screenshots/qa/`). This is manual evidence, not part
+  of the 139-test automated count; its unresolved findings are limitations recorded in
+  Section 7 and are not fixed here.
+- **Manual document and arithmetic review:** I opened all eight automatically posted invoices
+  and compared the extracted total, subtotal, tax and supplier against the paper, line by line,
+  at 3× zoom. That is how 09's 1-yen gap was caught, and how the handwritten annotation on 08
+  was found. I re-derived every automatically posted total by hand across the 8 auto-posted
+  invoices (01, 02, 03, 04, 05, 06, 11, 12): 304,000 + 30,400 = 334,400 (01);
+  1,419,080 + 141,908 = 1,560,988 (02); 75,840 + 6,067 and 39,500 + 3,950 = 125,357 (03);
+  219,000 + 21,900 = 240,900 (04); 397,000 + 39,700 = 436,700 (05); 93,000 + 9,300 = 102,300
+  (06); 113,700 + 11,370 = 125,070 (11); 540,000 + 54,000 = 594,000 (12).
+- **Human approvals:** after the 8 automatic postings, named human reviewers approved 08
+  (→ `ACC-0009`, ¥118,936 unchanged) and 09 (→ `ACC-0010`, printed ¥147,497, approved
+  ¥147,496) through the review path. I inspected the resulting `reviews`, `review_tasks` and
+  `postings` rows in `out/app.db`: final count is 8 automatic + 2 human = 10 registrations.
+- **API rules and negative controls:** trusted the API as the oracle: read `_check_shape` and
+  `_check_business_rules` before writing the payload builder, and mapped batch-path 409 and 422
+  to different outcomes with tests. Corrupting one line amount on `invoice_01.pdf` (`150,900`)
+  causes four checks (`line_math`, `subtotal`, `tax`, `total`) to fail; deleting a line amount
+  fails `line_amounts` instead of crashing; and a review approval of `147,500` on
+  `invoice_09.pdf` is refused by revalidation.
+- **Held-out verification:** tested with a synthetic arithmetic invoice (mixed 8% and 10% tax
+  rates plus a negative discount line); no new vision model run was made in order to respect
+  the call budget.
+- **Replay idempotency:** re-ran the batch with the cache in `replay` mode: 0 model calls,
+  0 new postings, identical accounting IDs.
 
 **A case where the AI got it wrong**
 
@@ -187,7 +222,8 @@ Invoice 08. The model transcribed `普通 1234567` and the handwritten `5 に変
 merged string, which reads as if the account number were `1234567 5`. I read the scan myself: the
 old number is struck through in red pen and the replacement is written beside it. The merge is
 exactly the failure mode that makes handwriting dangerous, so the pipeline never turns that string
-into a field: it is stored as an annotation, `applied: false`, and the document stays in review.
+into a field: it is stored as an annotation, `applied: false`, and the document is routed to
+human review rather than auto-posted.
 The second case is my own reasoning: I first classified 09 as `supplier_rounding_differs`, then
 checked the two printed tax figures against each other and saw the document contradicts itself
 (134,088 + 13,408 ≠ 147,497), which is a data error, not a rounding convention. The label was wrong
@@ -197,18 +233,18 @@ and the code now distinguishes the two by testing whether the document is self-c
 
 | Invoice | Result | How you handled it |
 |---|---|---|
-| 01 | posted, ACC-0001 | Text PDF. 3 lines, 304,000 + 30,400 = 334,400. |
-| 02 | posted, ACC-0002 | Text PDF, 2 pages, 26 lines; totals and the お支払期日 label sit on page 2, so the parser reads every page and takes each field from where it is printed. |
-| 03 | posted, ACC-0003 | Two tax rates (8% and 10%). Tax computed per code and floored: 6,067 + 3,950 = 10,017; total 125,357. |
-| 04 | posted, ACC-0004 | Scan with a handwritten 受領 1/20 経理 stamp. Transcribed as an annotation, not a bank change, so posting was not blocked. |
-| 05 | posted, ACC-0005 | Scan with 式 lines that carry no quantity or unit price; the line amount is still checked, so the reconciliation is unaffected. |
-| 06 | posted, ACC-0006 | Printed name ヤマダ製作所 vs master 株式会社山田製作所. Matched on 登録番号 T1010001000101, not fuzzy name alone. |
+| 01 | posted automatically, ACC-0001 | Text PDF. 3 lines, 304,000 + 30,400 = 334,400. |
+| 02 | posted automatically, ACC-0002 | Text PDF, 2 pages, 26 lines; totals and the お支払期日 label sit on page 2, so the parser reads every page and takes each field from where it is printed. |
+| 03 | posted automatically, ACC-0003 | Two tax rates (8% and 10%). Tax computed per code and floored: 6,067 + 3,950 = 10,017; total 125,357. |
+| 04 | posted automatically, ACC-0004 | Scan with a handwritten 受領 1/20 経理 stamp. Transcribed as an annotation, not a bank change, so posting was not blocked. |
+| 05 | posted automatically, ACC-0005 | Scan with 式 lines that carry no quantity or unit price; the line amount is still checked, so the reconciliation is unaffected. |
+| 06 | posted automatically, ACC-0006 | Printed name ヤマダ製作所 vs master 株式会社山田製作所. Matched on 登録番号 T1010001000101, not fuzzy name alone. |
 | 07 | duplicate, not posted | A re-scan of 01: different bytes, same partner + number + issue date + total. Caught on the content key, so the API never saw it. |
-| 08 | needs_review | Printed account number struck through, `5 に変更` handwritten beside it. Recorded as an annotation with `applied: false`; no replacement account number is extracted, normalised or stored. The UI states that approval covers registration of the verified amounts only, does not validate or change payment details, and requires a typed reason ("bank change referred to payment team / …"); there is no tick box. This is the human-review boundary: a human must call the supplier. |
-| 09 | needs_review | Printed 134,088 + printed tax 13,408 = 147,496, but the total box says 147,497. `printed_total_inconsistent`; the API can only accept 147,496, so 147,497 is unpostable. The UI offers the corrected approval with the printed amount preserved beside it, and every check is re-run before any posting. Nothing was posted to the real API (`review_tasks` holds `pending` in `out/app.db`; a dry-run rehearsal and earlier `return_to_supplier` row from Checkpoint C/D are preserved in `out/evidence_c_d/app.db`, and a real corrected posting was tested only against a stub API). |
+| 08 | approved by human, ACC-0009 | Scan held for review because of a handwritten note: printed account number struck through, `5 に変更` written beside it. Recorded as an annotation with `applied: false`; no replacement account number is extracted, normalised or stored, and the bank change is not applied or sent. A named reviewer approved registration of the verified amount **¥118,936 unchanged** (original total = approved total; no money edit), with a typed reason noting the handwritten change, that payment details are not validated or changed here, and that it must be confirmed with the supplier before payment. Posted as `ACC-0009`. The UI states that approval covers registration of the verified amounts only and requires the typed reason (no tick box). This is the human-review boundary: a human must call the supplier. |
+| 09 | approved by human, ACC-0010 | Held for review: the printed total **¥147,497** contradicts the printed subtotal and tax (**134,088 + 13,408 = 147,496**), so `printed_total_inconsistent`, and the API can only accept 147,496 (147,497 is unpostable). A named reviewer explicitly approved the corrected total **¥147,496** with a typed reason recording the one-yen correction; every check is re-run before posting. The retained review record keeps the printed original **¥147,497**, approved total **¥147,496**, reviewer, reason, UTC timestamp, revalidation checks and `ACC-0010` (`reviews` row, `review_tasks` state `posted`, `postings` row). Earlier dry-run/return history from Checkpoint C/D remains in `out/evidence_c_d/app.db`. |
 | 10 | blocked, not posted | 新星ロジスティクス株式会社 / T9090009000909 is not in the master. Identified, refused, nothing posted — no partner code was guessed. |
-| 11 | posted, ACC-0007 | 令和8年2月5日 and 令和8年3月31日 converted to 2026-02-05 / 2026-03-31; 113,700 + 11,370 = 125,070. |
-| 12 | posted, ACC-0008 | Discount line (△30,000) handled as printed: 540,000 + 54,000 = 594,000. |
+| 11 | posted automatically, ACC-0007 | 令和8年2月5日 and 令和8年3月31日 converted to 2026-02-05 / 2026-03-31; 113,700 + 11,370 = 125,070. |
+| 12 | posted automatically, ACC-0008 | Discount line (△30,000) handled as printed: 540,000 + 54,000 = 594,000. |
 
 **Registration is not payment authorisation.** A posting registers the verified amounts in the
 accounting system. It does not authorise, schedule or change a payment, and the payload has no bank
@@ -221,17 +257,25 @@ and a reason, and write both, with a UTC timestamp, the original total and the a
 session behind it, so it records who *claimed* the decision, not who made it. Real deployment needs
 an authenticated approver before this table can be treated as evidence.
 
-**Registered count, stated exactly.** In the clean `replay` batch against a clean accounting API
-(and independently in a fresh clone with a new venv and no `.env` or API key), **8** invoices were
-registered (`ACC-0001`–`ACC-0008`: `01`, `02`, `03`, `04`, `05`, `06`, `11`, `12`). The remaining
-four were not posted: `07` (`duplicate`), `10` (`blocked`), and `08`/`09` (`needs_review`, held
-with `pending` rows in `review_tasks`; neither was approved or posted to the real API, so the real
-API never exceeded **8**). When the API was stopped for the fresh-clone test and restarted via
-`python -m app.cli up`, the fresh in-memory API held **0** records against **8** in `out/app.db`,
-and `up` / `reconcile` reported `local_ahead_of_api` (`discrepancy: True`, exit 1) without
-reposting. Earlier Checkpoint C/D logs, screenshots, and SQLite state remain preserved in
-`out/evidence_c_d/` (commit `f73b09c`), and both `reset-state` runs are recorded in `audit_log`
-(`python -m app.cli audit`).
+**Registered count, stated exactly.** The final verified state is **10** registrations in the
+accounting API: **8 automatic postings** from the clean `replay` batch (`ACC-0001`–`ACC-0008`:
+`01`, `02`, `03`, `04`, `05`, `06`, `11`, `12`) plus **2 human-authorized postings** (`08` →
+`ACC-0009`, `09` → `ACC-0010`, approved through the review path with a typed reason and
+reviewer name; see Section 6). So **10 is not 10 automatic postings**: it is 8 automatic + 2
+human. `07` (`duplicate`) and `10` (`blocked`) remain unposted. The final rows are in
+`out/app.db` (`postings` has 10 rows including `ACC-0009`/`ACC-0010`; `reviews` and
+`review_tasks` retain both human decisions, including 09's printed ¥147,497 vs approved
+¥147,496).
+
+Historical test checkpoints (not the final count): at the earlier clean-`replay` checkpoint the
+real API held **8** records while `08`/`09` were still `needs_review`; earlier still, after the
+in-memory API was restarted it held **0** records against **8** local postings, and `up` /
+`reconcile` reported `local_ahead_of_api` (`discrepancy: True`, exit 1) without reposting. A
+fresh-clone replay test at commit `f73b09c` (new venv, no `.env` or API key) reproduced the same
+8-posted / 2-review / 1-duplicate / 1-blocked batch with 0 model calls. Those **8-record** and
+**0-record** figures are historical only. Earlier Checkpoint C/D logs, screenshots and SQLite
+state remain preserved in `out/evidence_c_d/` (commit `f73b09c`), and the reset actions are
+recorded in the append-only `audit_log` (`python -m app.cli audit`).
 
 ## 7. Cost, limits, and risk in production
 
@@ -258,6 +302,17 @@ reposting. Earlier Checkpoint C/D logs, screenshots, and SQLite state remain pre
   no login; it binds to localhost and is single-operator by design. A real deployment needs SSO, a
   CSRF token, and an approval permission — the transaction and audit code underneath does not
   change, but none of that exists here.
+- **Known coverage gaps and unfixed limitations.** The final automated suite (139 tests) is
+  not exhaustive. It **does** cover mocked Gemini/OpenRouter error paths and batch/claim safety,
+  but it does **not** cover: live provider or invoice-image fallback (the one live text-only
+  OpenRouter check hit HTTP 429 upstream after successful authentication); low-confidence
+  extraction thresholds (the ≥ 0.85 rule is in code, but boundary/low-confidence behaviour is
+  untested); prompt injection or adversarial instructions embedded in documents; every Japanese
+  era-date conversion or partner-matching branch (only the fixture/test cases are exercised); or
+  browser hotkeys. In the separate manual browser QA, the `j` (next), `k` (previous) and `r`
+  (focus reject reason) hotkeys did not work; only `a` (approve) worked. The automated hotkey
+  test only checks that the keydown guard is present in the page, not that the hotkeys function.
+  These hotkey defects are **not fixed**.
 - **How you would find out if something was registered incorrectly:** `python -m app.cli reconcile`
   compares the local audit trail with `GET /invoices` and exits non-zero on any divergence; every
   posting row carries the exact payload that was sent and the API response; every held document

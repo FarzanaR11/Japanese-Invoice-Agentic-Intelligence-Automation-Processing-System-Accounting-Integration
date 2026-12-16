@@ -268,7 +268,9 @@ def invoice_09_result(monkeypatch):
     monkeypatch.setattr(review_mod, "fetch_rates", lambda: RATES)
     monkeypatch.setattr(review_mod, "fetch_partners", lambda: [PARTNER_ROW])
     monkeypatch.setattr(review_mod, "registered_invoices", lambda: [])
-    return {"extraction": doc, "partner_match": {"partner_code": "P-1004"}}
+    return {"extraction": doc, "partner_match": {"partner_code": "P-1004"},
+            "decision": {"state": "needs_review", "auto_post": False,
+                         "reasons": ["printed_total_inconsistent"], "detail": {}}}
 
 
 def _req(**kw):
@@ -554,3 +556,107 @@ def test_two_page_scan_merge_keeps_every_line_and_takes_totals_from_page_two():
     assert merged["due_date"] == "2026-02-01"
     assert merged["total_amount"] == 330
     assert merged["confidence"]["invoice_number"] == 0.9     # the least certain wins
+
+# ------------------------------------------ review authorization guards
+def test_review_refuses_result_without_needs_review_decision(
+        invoice_09_result, tmp_path, monkeypatch):
+    result = copy.deepcopy(invoice_09_result)
+
+    def explode(payload):
+        raise AssertionError("an ineligible decision must never reach the API")
+
+    monkeypatch.setattr(review_mod, "submit", explode)
+    for decision in (None, {"state": "approved", "auto_post": True},
+                     {"state": "blocked", "auto_post": False},
+                     {"state": "duplicate", "auto_post": False}):
+        if decision is None:
+            result.pop("decision", None)
+        else:
+            result["decision"] = decision
+        db = tmp_path / "denied.db"
+        with pytest.raises(ReviewError):
+            decide_review(result, _req(), dry_run=False, db_path=db)
+        if db.exists():
+            conn = sqlite3.connect(db)
+            try:
+                assert conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM review_tasks").fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM postings").fetchone()[0] == 0
+            finally:
+                conn.close()
+
+
+def test_review_refuses_when_stored_decision_disagrees_with_supplied_result(
+        invoice_09_result, tmp_path, monkeypatch):
+    from app.state import connect, record_document
+
+    db = tmp_path / "stale.db"
+    conn = connect(db)
+    record_document(
+        conn, file="invoice_09.pdf", file_sha256="x" * 64, partner_code="P-1004",
+        invoice_number="OSK-26-0128", issue_date="2026-01-28",
+        total_amount=147497, content_key="key-09", extraction_method="vision",
+        state="approved", reasons=[], decision={"state": "approved", "auto_post": True},
+        result=invoice_09_result)
+    conn.close()
+
+    def explode(payload):
+        raise AssertionError("a forged needs_review result must not post")
+
+    monkeypatch.setattr(review_mod, "submit", explode)
+    with pytest.raises(ReviewError):
+        decide_review(invoice_09_result, _req(), dry_run=False, db_path=db)
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM review_tasks").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM postings").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_batch_never_posts_when_auto_post_is_false(tmp_path, monkeypatch):
+    import app.batch as batch
+
+    result = _approved_result()
+    result["decision"] = {"state": "approved", "auto_post": False,
+                          "reasons": [], "detail": {}}
+
+    def explode(payload):
+        raise AssertionError("auto_post=false must never reach the API")
+
+    monkeypatch.setattr(batch, "analyse_file", lambda *a, **k: result)
+    monkeypatch.setattr(batch, "api_invoices", lambda: [])
+    monkeypatch.setattr(batch, "submit", explode)
+    rows = batch.run_batch([INVOICES / "invoice_01.pdf"], post=True,
+                           db_path=tmp_path / "no_auto.db")
+    assert rows[0]["action"] == "approved_not_posted"
+    assert any("auto_post=true" in n for n in rows[0]["notes"])
+    conn = sqlite3.connect(tmp_path / "no_auto.db")
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM postings").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_batch_posts_an_explicit_approved_auto_post_decision(tmp_path, monkeypatch):
+    import app.batch as batch
+
+    result = _approved_result()
+    sent = []
+
+    def fake_submit(payload):
+        sent.append(payload)
+        return 201, {"success": True, "data": {"accounting_id": "ACC-7001",
+                                               "total_amount": payload["total_amount"]},
+                     "error": None}
+
+    monkeypatch.setattr(batch, "analyse_file", lambda *a, **k: result)
+    monkeypatch.setattr(batch, "api_invoices", lambda: [])
+    monkeypatch.setattr(batch, "submit", fake_submit)
+    rows = batch.run_batch([INVOICES / "invoice_01.pdf"], post=True,
+                           db_path=tmp_path / "auto_ok.db")
+    assert rows[0]["action"] == "posted"
+    assert rows[0]["accounting_id"] == "ACC-7001"
+    assert len(sent) == 1 and sent[0]["total_amount"] == 334400
+

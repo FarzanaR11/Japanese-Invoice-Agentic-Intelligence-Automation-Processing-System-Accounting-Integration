@@ -156,7 +156,7 @@
     </div>
     {% endif %}
 
-    {% if doc.decision.state == "needs_review" and task.state in ("pending", "approving") %}
+    {% if doc.decision.state == "needs_review" and task.state == "pending" %}
     <div class="panel">
       <h2>Decide</h2>
       {% if doc.decision.detail.get("bank_change") %}
@@ -262,7 +262,8 @@
     </div>
     {% endif %}
 
-    {% if task.state in ("posted", "dry_run_approved", "rejected", "returned") %}
+    {% if task.state in ("posted", "dry_run_approved", "rejected", "returned",
+                         "conflict", "failed", "uncertain", "approving") %}
     <div class="panel">
       <h2>Outcome</h2>
       <p><span class="badge b-{{ task.state }}">{{ task.state }}</span>
@@ -270,12 +271,52 @@
         {% if task.accounting_id %} · registered as <span class="mono">{{ task.accounting_id }}</span>{% endif %}
       </p>
       <p class="note">{{ task.reason }}</p>
+      {% if last_review and last_review.outcome_detail %}
+        <p class="note">{{ last_review.outcome_detail }}</p>
+      {% endif %}
       {% if task.state == "dry_run_approved" %}
         <p class="banner warn" style="margin-bottom:0">
           Dry run: the invoice was not sent to the accounting system. The audit row below records
           that the approval was exercised and that nothing was posted.
         </p>
+      {% elif task.state == "uncertain" %}
+        <p class="banner warn" style="margin-bottom:10px">
+          The posting outcome is <strong>uncertain</strong>: the API may have registered the
+          invoice before the response was lost. It was not retried. Check the accounting API
+          before any further action; reconciliation only reads the API and never re-posts.
+        </p>
+        <form method="post" action="/d/{{ file }}/resolve" data-once>
+          <button type="submit">Check accounting API and reconcile (no re-post)</button>
+        </form>
+      {% elif task.state == "approving" %}
+        <p class="banner warn" style="margin-bottom:10px">
+          The approval was <strong>interrupted while approving</strong>: the API may have
+          registered the invoice even though no local outcome was recorded. It was not retried.
+          Reconcile against the accounting API; this only reads and never re-posts.
+        </p>
+        <form method="post" action="/d/{{ file }}/resolve" data-once>
+          <button type="submit">Check accounting API and reconcile (no re-post)</button>
+        </form>
+      {% elif task.state in ("conflict", "failed") %}
+        <p class="banner err" style="margin-bottom:0">
+          The accounting API did not register this invoice. Nothing was reported as posted.
+        </p>
       {% endif %}
+    </div>
+    {% endif %}
+
+    {% if posting and posting.status == "uncertain"
+          and task.state not in ("uncertain", "approving") %}
+    <div class="panel">
+      <h2>Uncertain posting</h2>
+      <p class="banner warn" style="margin-bottom:10px">
+        A posting attempt for this invoice is <strong>uncertain</strong>: the API may have
+        registered it before the response was lost. It was not retried. Reconciliation
+        only reads GET /invoices and never re-posts.
+      </p>
+      <form method="post" action="/d/{{ file }}/resolve" data-once>
+        <button type="submit">Check accounting API and reconcile (no re-post)</button>
+      </form>
     </div>
     {% endif %}
 
@@ -287,6 +328,9 @@
           <div class="audit-head">
             <strong>#{{ r.id }} {{ r.action }}</strong>
             {% if r.dry_run %}<span class="badge b-dry_run_approved">rehearsal — nothing posted</span>
+            {% elif r.outcome == "uncertain" %}<span class="badge b-warn">outcome uncertain — not confirmed posted</span>
+            {% elif r.outcome == "conflict" %}<span class="badge b-rejected">API conflict — duplicate</span>
+            {% elif r.outcome == "failed" %}<span class="badge b-fail">rejected by API — not posted</span>
             {% elif r.posted %}<span class="badge b-pass">posted {{ r.accounting_id }}</span>
             {% else %}<span class="badge b-pending">not posted</span>{% endif %}
             {% if r.reason_code %}<span class="badge b-rejected">{{ r.reason_code }}</span>{% endif %}
@@ -305,6 +349,7 @@
               {% endif %}
             </dd>
             {% if r.accounting_id %}<dt>accounting id</dt><dd class="mono">{{ r.accounting_id }}</dd>{% endif %}
+            {% if r.outcome_detail %}<dt>outcome detail</dt><dd class="small">{{ r.outcome_detail }}</dd>{% endif %}
           </dl>
         </div>
         {% endfor %}

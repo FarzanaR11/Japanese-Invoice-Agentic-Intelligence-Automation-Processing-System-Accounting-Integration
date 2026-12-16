@@ -57,8 +57,10 @@ stops there.
 .venv/bin/python -m pytest -q
 ```
 
-78 tests, about 6 s, no network, no model calls. The accounting API is stubbed at the `submit`
-boundary where a write path is being proven.
+139 tests pass (1 warning, about 20–30 s): fully offline, no network and no model calls. The
+warning is the pre-existing Starlette/httpx deprecation warning. The accounting API is stubbed at
+the `submit` boundary where a write path is being proven; provider fallback is covered by mocked
+tests, not a live invoice-image check.
 
 ## Dry run vs real approval in the UI
 
@@ -86,11 +88,17 @@ authorise or change payment, and no screen accepts bank details.
 | Mode | How to select | What happens |
 |---|---|---|
 | `replay` (default) | nothing, or `LLM_MODE=replay` | Every scan is looked up in `llm_cache/` by `sha256(file, page, prompt version, model)`. Nine responses are committed, so the batch reproduces with **0 network calls and no key**. A cache miss in replay mode raises instead of calling the API. |
-| `live` | `LLM_MODE=live` plus `GEMINI_API_KEY` in `.env` | Scans are sent to `gemini-3.5-flash-lite` (one call per page) and each response is written to `llm_cache/` immediately. Text PDFs never call the model. `MAX_MODEL_CALLS_PER_RUN` (default 25) aborts the run loudly if exceeded. |
+| `live` | `LLM_MODE=live` plus `GEMINI_API_KEY` in `.env` | Scans are sent to `gemini-3.5-flash-lite` (one call per page) and each response is written to `llm_cache/` immediately. On transient Gemini failures only (HTTP 429, 5xx, timeout, connection error), one fallback attempt uses `OPENROUTER_API_KEY` with the free vision model `google/gemma-4-31b-it:free` (override with `OPENROUTER_MODEL`, which must end in `:free`). 400/401/403/404 and validation failures never fall back. Text PDFs never call the model. `MAX_MODEL_CALLS_PER_RUN` (default 25) aborts the run loudly if exceeded. |
 
-`GEMINI_API_KEY` is only ever read from `.env` (gitignored) or the environment, never logged or
-printed. `gemini-3.6-flash` is reserved for a single final-quality pass and is not used by the batch,
+`GEMINI_API_KEY` and `OPENROUTER_API_KEY` are only ever read from `.env` (gitignored) or the
+environment, never logged or printed. Provider and model metadata are stored with each cached
+vision extraction. If both providers fail, the invoice is held for human review instead of being
+posted. `gemini-3.6-flash` is reserved for a single final-quality pass and is not used by the batch,
 the CLI, the UI or the tests.
+
+A live text-only OpenRouter check on 2026-12-16 authenticated successfully but returned HTTP 429
+(temporary upstream rate limit on the free model). Live invoice-image fallback has not been
+verified live; it is covered only by mocked tests.
 
 ## What is committed, what is not
 

@@ -16,10 +16,12 @@ import httpx
 from PIL import Image, ImageOps
 
 from .config import ROOT, settings
+from .providers import (GEMINI_ENDPOINT, ExtractionFailed, ProviderError,
+                        call_gemini, call_openrouter, valid_free_openrouter_model)
 
 CACHE_DIR = ROOT / "llm_cache"
 PROMPT_VERSION = "v1"
-ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+ENDPOINT = GEMINI_ENDPOINT
 
 PROMPT = """You are extracting data from one page of a Japanese invoice.
 
@@ -174,15 +176,72 @@ def prepare_image(image_bytes: bytes, is_pdf_scan: bool) -> tuple[bytes, str]:
     return buf.getvalue(), "image/jpeg"
 
 
+def _check_budget() -> None:
+    if STATS["calls"] >= settings.max_model_calls:
+        raise BudgetExceeded(
+            f"model-call budget exhausted: {STATS['calls']} >= "
+            f"MAX_MODEL_CALLS_PER_RUN={settings.max_model_calls}"
+        )
+
+
+def _record_error(exc: ProviderError) -> None:
+    STATS["errors"].append({
+        "provider": exc.provider,
+        "model": exc.model,
+        "status": exc.status,
+        "body": (exc.body if exc.body is not None else str(exc))[:400],
+    })
+
+
+def _store_entry(key: str, file_sha: str, page: int, result: dict,
+                 *, fallback_from: str | None = None,
+                 fallback_reason: str | None = None) -> dict:
+    entry = {
+        "key": key,
+        "provider": result["provider"],
+        "model": result["model"],
+        "file_sha256": file_sha,
+        "page": page,
+        "prompt_version": PROMPT_VERSION,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "usage": result["usage"],
+        "finish_reason": result.get("finish_reason"),
+        "response": result["response"],
+    }
+    if fallback_from:
+        entry["fallback_from"] = fallback_from
+    if fallback_reason:
+        entry["fallback_reason"] = fallback_reason[:400]
+    _write(key, entry)          # written immediately, before anything else can fail
+    STATS["misses"] += 1
+    STATS["tokens"].append({
+        "key": key, "provider": result["provider"], "model": result["model"],
+        "page": page, **result["usage"],
+    })
+    return entry
+
+
 def extract_page(image_bytes: bytes, mime: str, file_sha: str, page: int,
                  model: str | None = None) -> dict:
     model = model or settings.gemini_model
     key = cache_key(file_sha, page, model)
+    fallback_model = settings.openrouter_model
+    fallback_key = (cache_key(file_sha, page, f"openrouter:{fallback_model}")
+                    if valid_free_openrouter_model(fallback_model) else None)
 
     cached = _read(key)
     if cached is not None:
         STATS["hits"] += 1
+        cached = dict(cached)
+        cached.setdefault("provider", "gemini")
         return cached
+    if fallback_key:
+        cached = _read(fallback_key)
+        if cached is not None:
+            STATS["hits"] += 1
+            cached = dict(cached)
+            cached.setdefault("provider", "openrouter")
+            return cached
 
     mode = settings.llm_mode
     if mode == "replay":
@@ -192,63 +251,38 @@ def extract_page(image_bytes: bytes, mime: str, file_sha: str, page: int,
     if mode != "live":
         raise ValueError(f"unknown LLM_MODE {mode!r}")
 
-    if STATS["calls"] >= settings.max_model_calls:
-        raise BudgetExceeded(
-            f"model-call budget exhausted: {STATS['calls']} >= "
-            f"MAX_MODEL_CALLS_PER_RUN={settings.max_model_calls}"
-        )
-
-    import base64
-    body = {
-        "contents": [{"parts": [
-            {"text": PROMPT},
-            {"inline_data": {"mime_type": mime, "data": base64.b64encode(image_bytes).decode()}},
-        ]}],
-        "generationConfig": {
-            "temperature": 0,
-            "responseMimeType": "application/json",
-            "responseSchema": SCHEMA,
-        },
-    }
+    _check_budget()
     STATS["calls"] += 1
-    r = httpx.post(ENDPOINT.format(model=model),
-                   headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-                   json=body, timeout=120)
+    try:
+        result = call_gemini(model, PROMPT, SCHEMA, image_bytes, mime)
+    except ProviderError as primary:
+        _record_error(primary)
+        if not primary.fallback_eligible:
+            raise ExtractionFailed(
+                f"gemini failed without fallback: {primary}",
+                provider=primary.provider, model=primary.model,
+                status=primary.status, body=primary.body,
+            ) from primary
 
-    if r.status_code == 429:
-        STATS["errors"].append({"status": 429, "body": r.text[:400]})
-        raise RateLimited(r.text[:400])
-    if r.status_code != 200:
-        STATS["errors"].append({"status": r.status_code, "body": r.text[:400]})
-        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:400]}")
-
-    payload = r.json()
-    text = payload["candidates"][0]["content"]["parts"][0]["text"]
-    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    usage = payload.get("usageMetadata", {})
-
-    entry = {
-        "key": key,
-        "model": model,
-        "file_sha256": file_sha,
-        "page": page,
-        "prompt_version": PROMPT_VERSION,
-        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "usage": {
-            "prompt_tokens": usage.get("promptTokenCount"),
-            "output_tokens": usage.get("candidatesTokenCount"),
-            "thought_tokens": usage.get("thoughtsTokenCount", 0),
-            "image_tokens": next((d.get("tokenCount") for d in usage.get("promptTokensDetails", [])
-                                  if d.get("modality") == "IMAGE"), None),
-            "total_tokens": usage.get("totalTokenCount"),
-        },
-        "finish_reason": payload["candidates"][0].get("finishReason"),
-        "response": json.loads(text),
-    }
-    _write(key, entry)          # written immediately, before anything else can fail
-    STATS["misses"] += 1
-    STATS["tokens"].append({"key": key, "model": model, "page": page, **entry["usage"]})
-    return entry
+        # One controlled fallback attempt for transient provider failures only.
+        _check_budget()
+        STATS["calls"] += 1
+        try:
+            result = call_openrouter(fallback_model, PROMPT, SCHEMA,
+                                     image_bytes, mime)
+        except ProviderError as secondary:
+            _record_error(secondary)
+            raise ExtractionFailed(
+                f"gemini failed ({primary}); openrouter fallback failed ({secondary})",
+                provider=secondary.provider, model=secondary.model,
+                status=secondary.status, body=secondary.body,
+            ) from secondary
+        return _store_entry(
+            fallback_key, file_sha, page, result,
+            fallback_from="gemini",
+            fallback_reason=f"{primary.status or type(primary).__name__}: {primary}",
+        )
+    return _store_entry(key, file_sha, page, result)
 
 
 def rasterise(path: str, dpi: int = 200) -> list[bytes]:

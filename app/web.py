@@ -25,9 +25,10 @@ from fastapi.templating import Jinja2Templates
 from .config import ROOT, settings
 from .partners import fetch_partners, match_partner
 from .review import (MIN_REASON_CHARS, REJECT_CODES, ReviewError, ReviewRequest,
-                     decide_review)
-from .state import (all_postings, connect, ensure_task, get_draft, get_task,
-                    reviews_for, save_draft)
+                     decide_review, recheck_document, resolve_uncertain_posting,
+                     save_review_draft)
+from .state import (all_postings, connect, ensure_task, get_draft, get_posting,
+                    get_task, reviews_for)
 from .validate import registered_invoices
 
 INVOICE_DIR = ROOT / "take-home" / "invoices"
@@ -54,7 +55,9 @@ def queue_rows() -> list[dict]:
             """SELECT d.file, d.invoice_number, d.partner_code, d.total_amount, d.state,
                       d.reasons, d.decision_json, d.result_json, t.state AS task_state,
                       t.reviewer AS task_reviewer, t.updated_at AS task_at,
-                      t.accounting_id AS task_accounting_id
+                      t.accounting_id AS task_accounting_id,
+                      (SELECT p.status FROM postings p WHERE p.file = d.file
+                       ORDER BY p.posted_at DESC LIMIT 1) AS posting_status
                FROM documents d LEFT JOIN review_tasks t ON t.file = d.file
                ORDER BY d.file""")]
     finally:
@@ -76,6 +79,7 @@ def queue_rows() -> list[dict]:
             "task_reviewer": d["task_reviewer"],
             "task_at": d["task_at"],
             "accounting_id": d["task_accounting_id"],
+            "posting_status": d["posting_status"],
             "actionable": gate == "needs_review",
             "show_task": gate == "needs_review" or bool(task_state and task_state != "pending"),
         })
@@ -214,10 +218,24 @@ def detail(request: Request, file: str, msg: str | None = None, error: str | Non
     prev_file = rows[idx - 1]["file"] if idx > 0 else None
     next_file = rows[idx + 1]["file"] if idx + 1 < len(rows) else None
 
+    conn = _conn()
+    try:
+        prow = get_posting(conn, doc["result"].get("content_key"))
+        if prow is None or prow.get("file") != file:
+            latest = conn.execute(
+                "SELECT * FROM postings WHERE file = ? ORDER BY posted_at DESC LIMIT 1",
+                (file,)).fetchone()
+            prow = dict(latest) if latest else prow
+        posting = prow
+    finally:
+        conn.close()
+
     total_check = next((c for c in result["checks"] if c["name"] == "total"), None)
     return templates.TemplateResponse(request, "doc.html", {
         "file": file, "doc": doc, "ex": ex, "result": result, "task": task,
-        "reviews": reviews, "draft": draft, "draft_is_prefill": prefill,
+        "posting": posting,
+        "reviews": reviews, "last_review": reviews[-1] if reviews else None,
+        "draft": draft, "draft_is_prefill": prefill,
         "checks": _checks(result),
         "partner_printed": partner_printed, "reg_no": reg_no,
         "in_master": in_master, "master_size": len(master),
@@ -255,11 +273,16 @@ def approve(file: str, reviewer: str = Form(""), reason: str = Form(""),
     if out.get("already_decided"):
         return _back(file, msg=out["note"])
     if out.get("error"):
-        return _back(file, error=out["error"])
+        return _back(file, error=str(out["error"]))
     if next:
         return _next_after(file)
-    target = ("dry run recorded, nothing posted" if out["dry_run"]
-              else f"posted {out['accounting_id']}")
+    if out["dry_run"]:
+        target = "dry run recorded, nothing posted"
+    elif out.get("posted") is True:
+        target = f"posted {out['accounting_id']}"
+    else:
+        return _back(file, error="posting was not confirmed; nothing was reported "
+                                 "as successful")
     return _back(file, msg=f"{target} (review #{out.get('review_id')})")
 
 
@@ -300,38 +323,41 @@ def return_to_supplier(file: str, reviewer: str = Form(""), reason: str = Form("
 @app.post("/d/{file}/save")
 def save(file: str, reviewer: str = Form(""), reason: str = Form(""),
          approved_total: str = Form("")):
+    doc = load_document(file)
     try:
         amount = (None if approved_total.strip() == ""
                   else int(approved_total.replace(",", "").strip()))
     except ValueError:
         return _back(file, error="the corrected amount must be a whole number of yen")
-    conn = _conn()
     try:
-        save_draft(conn, file=file, reviewer=reviewer.strip() or None,
-                   reason=reason.strip() or None, approved_total=amount)
-        ensure_task(conn, file)
-    finally:
-        conn.close()
+        save_review_draft(doc["result"], file=file,
+                          reviewer=reviewer.strip() or None,
+                          reason=reason.strip() or None, approved_total=amount)
+    except ReviewError as exc:
+        return _back(file, error=str(exc))
     return _next_after(file)
 
 
 @app.post("/d/{file}/recheck")
 def recheck(file: str):
     doc = load_document(file)
-    ex = doc["result"]["extraction"]
-    partner = match_partner((ex.get("partner") or {}).get("printed_name", ""),
-                            (ex.get("partner") or {}).get("registration_no", ""),
-                            _master())
-    if partner.partner is None:
-        return _back(file, error="the supplier is still not in the accounting master; "
-                                 "nothing was changed")
-    conn = _conn()
     try:
-        ensure_task(conn, file)
-    finally:
-        conn.close()
-    return _back(file, msg=f"supplier now matches {partner.partner['partner_code']}; "
-                           f"re-run the batch to re-decide this document")
+        message = recheck_document(doc["result"], file, partners=_master())
+    except ReviewError as exc:
+        return _back(file, error=str(exc))
+    return _back(file, msg=message)
+
+
+@app.post("/d/{file}/resolve")
+def resolve_uncertain(file: str):
+    """Check GET /invoices for one ambiguous posting; never re-POST."""
+    try:
+        out = resolve_uncertain_posting(file)
+    except ReviewError as exc:
+        return _back(file, error=str(exc))
+    if out.get("posted"):
+        return _back(file, msg=out["message"])
+    return _back(file, error=out["message"])
 
 
 @app.get("/d/{file}/supplier.csv")
@@ -373,9 +399,9 @@ def media(file: str):
 def _back(file: str, msg: str | None = None, error: str | None = None):
     q = []
     if msg:
-        q.append(f"msg={quote(msg)}")
+        q.append(f"msg={quote(str(msg))}")
     if error:
-        q.append(f"error={quote(error)}")
+        q.append(f"error={quote(str(error))}")
     suffix = ("?" + "&".join(q)) if q else ""
     return RedirectResponse(f"/d/{quote(file)}{suffix}", status_code=303)
 

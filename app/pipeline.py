@@ -18,6 +18,7 @@ from .ingest import classify
 from .normalize import content_key
 from .normalize_vision import normalize_vision
 from .partners import fetch_partners, match_partner
+from .providers import ExtractionFailed, ProviderError
 from .validate import (check_duplicate, check_evidence, check_identity, fetch_rates,
                        reconcile, registered_invoices)
 
@@ -75,13 +76,90 @@ def extract_document(path: str | Path, model: str | None = None) -> dict:
         pages = [path.read_bytes()]
 
     docs = []
+    page_meta = []
     for i, raw_page in enumerate(pages, start=1):
         image_bytes, mime = prepare_image(raw_page, kind == "pdf_scan")
         entry = extract_page(image_bytes, mime, sha, i, model=model)
-        docs.append(normalize_vision(entry["response"], str(path), len(pages)))
+        provider = entry.get("provider") or (
+            "gemini" if str(entry.get("model", "")).startswith("gemini") else None)
+        used_model = entry.get("model")
+        try:
+            normalized = normalize_vision(entry["response"], str(path), len(pages))
+        except Exception as exc:
+            raise ExtractionFailed(
+                f"invalid extraction response from {provider or 'provider'}: {exc}",
+                provider=provider or "provider", model=used_model,
+            ) from exc
+        docs.append(normalized)
+        page_meta.append({"page": i, "provider": provider, "model": used_model})
     doc = _merge_pages(docs, str(path))
     doc["extraction_method"] = "vision"
+    providers_used = {p["provider"] for p in page_meta}
+    models_used = {p["model"] for p in page_meta}
+    doc["provider"] = next(iter(providers_used)) if len(providers_used) == 1 else "mixed"
+    doc["model"] = next(iter(models_used)) if len(models_used) == 1 else "mixed"
+    doc["pages"] = page_meta
     return doc
+
+
+def _held_extraction_result(path: str | Path, exc: ProviderError) -> dict:
+    """Safe human-review result when extraction could not complete.
+
+    No provider produced a validated document, so the pipeline must never post;
+    the invoice is held with an explicit decision reason. Deterministic
+    validation/review gates remain the only route back into posting.
+    """
+    message = str(exc)
+    provider = getattr(exc, "provider", None)
+    model = getattr(exc, "model", None)
+    doc = {
+        "source": str(path),
+        "page_count": 0,
+        "extraction_method": "unavailable",
+        "provider": provider,
+        "model": model,
+        "pages": [],
+        "currency": "JPY",
+        "partner": {"printed_name": None, "registration_no": None, "address": None},
+        "invoice_number": None,
+        "issue_date": None,
+        "due_date": None,
+        "lines": [],
+        "subtotal": None,
+        "tax_breakdown": [],
+        "tax_amount": None,
+        "total_amount": None,
+        "total_box": None,
+        "handwritten_annotations": [],
+        "notes": [],
+        "suspicious_notes": [],
+        "evidence": {},
+        "confidence": {},
+        "warnings": [f"extraction_failed: {message}"],
+    }
+    key = content_key(None, None, None, None)
+    return {
+        "extraction": doc,
+        "partner_match": {
+            "partner_code": None, "method": "extraction_failed",
+            "confirmed": False, "detail": message,
+        },
+        "checks": [],
+        "reconciliation": {"error": message, "ok": False},
+        "critical_fields": {},
+        "annotations": {
+            "detected": False, "evidence": [], "applied": False,
+            "policy": "annotation only; human review required; stored payment details unchanged",
+        },
+        "content_key": key,
+        "decision": {
+            "state": "needs_review", "auto_post": False,
+            "reasons": ["extraction_failed"],
+            "detail": {"extraction_error": message,
+                       "provider": provider, "model": model},
+        },
+        "invoice_number_format_valid": False,
+    }
 
 
 def prefix_status_for(doc: dict, match, registered: list[dict]) -> str:
@@ -102,7 +180,10 @@ def analyse_file(path: str | Path, model: str | None = None,
     """`own_postings` maps content_key -> file we previously posted. It lets a
     replay of the same file be reported as 'already posted' while a *different*
     file describing the same invoice stays a duplicate."""
-    doc = extract_document(path, model=model)
+    try:
+        doc = extract_document(path, model=model)
+    except ProviderError as exc:
+        return _held_extraction_result(path, exc)
 
     partners = fetch_partners()
     rates = fetch_rates()
