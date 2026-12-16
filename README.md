@@ -57,7 +57,7 @@ stops there.
 .venv/bin/python -m pytest -q
 ```
 
-77 tests, about 6 s, no network, no model calls. The accounting API is stubbed at the `submit`
+78 tests, about 6 s, no network, no model calls. The accounting API is stubbed at the `submit`
 boundary where a write path is being proven.
 
 ## Dry run vs real approval in the UI

@@ -1,19 +1,21 @@
 # Submission
 
-- Name: riya
+- Name: Farzana Rahman
 - Submission date (YYYY-MM-DD): 2026-12-16
-- Hours actually spent: 1.8 h (13:13–15:01 on 2026-12-16, taken from `git log` and file
-  timestamps). Filled in at each checkpoint from the actual work, not estimated at the end.
-  timestamps). Filled in at each checkpoint from the actual work, not estimated at the end.
-- Repository / how to run it: this directory. `python -m app.cli batch` runs the 12 invoices and
-  posts only what the gate approves; `python -m app.cli reconcile` compares the local audit trail
-  with the API; `python -m app.cli ui` serves the review UI on http://127.0.0.1:8000. Start
-  `python accounting_api.py` first (unmodified, port 8080).
+- Hours actually spent: <HOURS>
+- Repository / how to run it: this directory. `.venv/bin/python -m app.cli up` (or
+  `python -m app.cli up`) starts the accounting API (port 8080) and review UI (port 8000) if
+  needed, runs the 12-invoice batch in `replay` mode, and compares local state with the API.
+  Individual commands: `python -m app.cli batch` runs the 12 invoices and posts only what the
+  gate approves; `python -m app.cli reconcile` compares the local audit trail with the API;
+  `python -m app.cli audit` prints the append-only audit log (including `reset-state --reason`);
+  `python -m app.cli ui` serves the review UI on http://127.0.0.1:8000. Start
+  `python accounting_api.py` first (unmodified, port 8080) if running commands individually.
   `LLM_MODE=replay` (the default) uses the committed `llm_cache/` and never calls the network, so
   the whole batch reproduces with no API key. `LLM_MODE=live` needs `GEMINI_API_KEY` in `.env`.
   The UI is dry-run by default (`UI_DRY_RUN=1`): validations and audit rows are real, nothing is
   posted. Set `UI_DRY_RUN=0` to let an approval reach `POST /invoices`.
-  Tests: `python -m pytest -q` (77 tests, no network, no model calls).
+  Tests: `python -m pytest -q` (78 tests, no network, no model calls).
 
 ## 1. Understanding the request
 
@@ -71,11 +73,12 @@ valid shape (scans). Everything else is a review case or a refusal — never a g
    reviewer name, timestamp and reason. The page renders the stored extraction as-is, so the UI
    cannot drift from what the gate decided, and every action goes back through the same reviewer
    code path (revalidation, claim, audit) rather than reimplementing it in the browser.
-9. 77 tests: the review-UI cases the brief names (approve, reject, return, invalid money edit,
-   failed re-validation, double click, two simultaneous approvals) plus reconciliation, both
-   rounding cases, duplicate-by-content, idempotent re-runs, API 409/422 mapping, budget and replay
-   guards, negative controls, a held-out synthetic invoice, and one stub-API write-path test each
-   for 08 and 09.
+9. 78 tests (`python -m pytest -q`): the review-UI cases the brief names (approve, reject, return,
+   invalid money edit, failed re-validation, double click, two simultaneous approvals) plus
+   reconciliation, both rounding cases, duplicate-by-content, idempotent re-runs, batch
+   `review_tasks` creation for `needs_review` only, API 409/422 mapping, budget and replay guards,
+   negative controls, a synthetic held-out arithmetic test (no new vision call), and one stub-API
+   write-path test each for 08 and 09.
 
 **What you left out, and why**
 
@@ -158,13 +161,18 @@ summary.
 - Opened all eight posted invoices and compared the extracted total, subtotal, tax and supplier
   against the paper, line by line, at 3× zoom. That is how 09's 1-yen gap was caught, and how the
   handwritten annotation on 08 was found.
-- Re-derived every posted total by hand: 304,000 + 30,400; 1,419,080 + 141,908; 75,840 + 6,067 and
-  39,500 + 3,950; 134,088 + 13,408; 110,000 + 8,936; 540,000 + 54,000.
+- Re-derived every posted total by hand across all 8 posted invoices (01, 02, 03, 04, 05, 06, 11,
+  12): 304,000 + 30,400 = 334,400 (01); 1,419,080 + 141,908 = 1,560,988 (02); 75,840 + 6,067 and
+  39,500 + 3,950 = 125,357 (03); 219,000 + 21,900 = 240,900 (04); 397,000 + 39,700 = 436,700 (05);
+  93,000 + 9,300 = 102,300 (06); 113,700 + 11,370 = 125,070 (11); 540,000 + 54,000 = 594,000 (12).
 - Trusted the API as the oracle: read `_check_shape` and `_check_business_rules` before writing the
   payload builder, and mapped 409 and 422 to different outcomes with tests.
-- Negative controls: corrupt one line amount and four checks must fail; delete a line amount and
-  the run must record a failure rather than crash; a review approval of 147,500 must be refused by
+- Negative controls: corrupting one line amount on `invoice_01.pdf` (`150,900`) causes four checks
+  (`line_math`, `subtotal`, `tax`, `total`) to fail; deleting a line amount fails `line_amounts`
+  instead of crashing; and a review approval of `147,500` on `invoice_09.pdf` is refused by
   revalidation.
+- Held-out verification: tested with a synthetic arithmetic invoice (mixed 8% and 10% tax rates plus
+  a negative discount line); no new vision model run was made in order to respect the call budget.
 - Re-ran the batch with the cache in `replay` mode: 0 model calls, 0 new postings, identical
   accounting IDs.
 - Drove the real UI in a real browser (headless Chrome against `python -m app.cli ui`), not only
@@ -197,7 +205,7 @@ and the code now distinguishes the two by testing whether the document is self-c
 | 06 | posted, ACC-0006 | Printed name ヤマダ製作所 vs master 株式会社山田製作所. Matched on 登録番号 T1010001000101, not fuzzy name alone. |
 | 07 | duplicate, not posted | A re-scan of 01: different bytes, same partner + number + issue date + total. Caught on the content key, so the API never saw it. |
 | 08 | needs_review | Printed account number struck through, `5 に変更` handwritten beside it. Recorded as an annotation with `applied: false`; no replacement account number is extracted, normalised or stored. The UI states that approval covers registration of the verified amounts only, does not validate or change payment details, and requires a typed reason ("bank change referred to payment team / …"); there is no tick box. This is the human-review boundary: a human must call the supplier. |
-| 09 | needs_review | Printed 134,088 + printed tax 13,408 = 147,496, but the total box says 147,497. `printed_total_inconsistent`; the API can only accept 147,496, so 147,497 is unpostable. The UI offers the corrected approval with the printed amount preserved beside it, and every check is re-run before any posting. What exists on record is a **rehearsal** (`dry_run=1, posted=0`, approved 147,496, printed 147,497) plus the earlier return-to-supplier row; a real corrected posting was proven only against a stub API in tests. Nothing was posted. |
+| 09 | needs_review | Printed 134,088 + printed tax 13,408 = 147,496, but the total box says 147,497. `printed_total_inconsistent`; the API can only accept 147,496, so 147,497 is unpostable. The UI offers the corrected approval with the printed amount preserved beside it, and every check is re-run before any posting. Nothing was posted to the real API (`review_tasks` holds `pending` in `out/app.db`; a dry-run rehearsal and earlier `return_to_supplier` row from Checkpoint C/D are preserved in `out/evidence_c_d/app.db`, and a real corrected posting was tested only against a stub API). |
 | 10 | blocked, not posted | 新星ロジスティクス株式会社 / T9090009000909 is not in the master. Identified, refused, nothing posted — no partner code was guessed. |
 | 11 | posted, ACC-0007 | 令和8年2月5日 and 令和8年3月31日 converted to 2026-02-05 / 2026-03-31; 113,700 + 11,370 = 125,070. |
 | 12 | posted, ACC-0008 | Discount line (△30,000) handled as printed: 540,000 + 54,000 = 594,000. |
@@ -213,16 +221,17 @@ and a reason, and write both, with a UTC timestamp, the original total and the a
 session behind it, so it records who *claimed* the decision, not who made it. Real deployment needs
 an authenticated approver before this table can be treated as evidence.
 
-**Registered count, stated exactly.** The maximum this set can reach is **10 registered**: the 8
-already auto-posted, plus 09 after a corrected human approval, plus 08 after a human approval for
-registration only. If only one of 08/09 is approved the total is 9; if neither, it is 8. The other
-two files are never registered: 07 is a duplicate and 10 is blocked because the API's partner
-master is fixed. During this checkpoint the real API was **not** at 8: the deliberately restarted
-API from the previous checkpoint was empty (0 records, in-memory by design), and neither the batch
-nor the UI re-posted the 8 local postings to restore the count — that would have been automatic
-repair of a divergence. `reconcile` reports 0 in the API against 8 in the local audit trail and
-exits non-zero; that divergence is the evidence, not a bug to paper over. The 09 rehearsal posted
-nothing, so the API's real count is **0**, unchanged by this checkpoint.
+**Registered count, stated exactly.** In the clean `replay` batch against a clean accounting API
+(and independently in a fresh clone with a new venv and no `.env` or API key), **8** invoices were
+registered (`ACC-0001`–`ACC-0008`: `01`, `02`, `03`, `04`, `05`, `06`, `11`, `12`). The remaining
+four were not posted: `07` (`duplicate`), `10` (`blocked`), and `08`/`09` (`needs_review`, held
+with `pending` rows in `review_tasks`; neither was approved or posted to the real API, so the real
+API never exceeded **8**). When the API was stopped for the fresh-clone test and restarted via
+`python -m app.cli up`, the fresh in-memory API held **0** records against **8** in `out/app.db`,
+and `up` / `reconcile` reported `local_ahead_of_api` (`discrepancy: True`, exit 1) without
+reposting. Earlier Checkpoint C/D logs, screenshots, and SQLite state remain preserved in
+`out/evidence_c_d/` (commit `f73b09c`), and both `reset-state` runs are recorded in `audit_log`
+(`python -m app.cli audit`).
 
 ## 7. Cost, limits, and risk in production
 
