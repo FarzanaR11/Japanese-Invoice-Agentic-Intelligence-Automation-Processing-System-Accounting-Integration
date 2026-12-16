@@ -1,0 +1,23 @@
+# secrets
+.env
+.env.local
+
+# python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# runtime state
+app.db
+app.db-journal
+app.db-wal
+app.db-shm
+
+# outputs (report.md is committed as evidence)
+out/*
+!out/report.md
+
+# llm_cache/ IS committed on purpose: it lets the demo run in replay mode
+# with no API key. Do not add it here.
