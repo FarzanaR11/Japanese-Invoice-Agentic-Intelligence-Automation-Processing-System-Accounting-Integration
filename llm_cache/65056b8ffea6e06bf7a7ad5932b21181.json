@@ -1,0 +1,75 @@
+{
+  "key": "65056b8ffea6e06bf7a7ad5932b21181",
+  "model": "gemini-3.5-flash-lite",
+  "file_sha256": "e96b7baf7f1ea8d92cccfc62efd9dcbf1571125dbca8e466d0f8494ab1e1ae82",
+  "page": 1,
+  "prompt_version": "v1",
+  "created_utc": "2026-12-16T08:22:07+00:00",
+  "usage": {
+    "prompt_tokens": 1353,
+    "output_tokens": 628,
+    "thought_tokens": 0,
+    "image_tokens": 1092,
+    "total_tokens": 1981
+  },
+  "finish_reason": "STOP",
+  "response": {
+    "invoice_number": "SATO-260118",
+    "issue_date": "2026/01/18",
+    "due_date": "2026/03/31",
+    "partner_name": "有限会社佐藤商店",
+    "registration_no": "T2020002000202",
+    "partner_address": "埼玉県さいたま市大宮区桜木町3-4-5",
+    "lines": [
+      {
+        "description": "事務用品セット",
+        "quantity": "15",
+        "unit": "セット",
+        "unit_price": "4,800",
+        "rate_percent": "",
+        "amount": "¥72,000",
+        "tax_code": ""
+      },
+      {
+        "description": "コピー用紙 A4",
+        "quantity": "60",
+        "unit": "箱",
+        "unit_price": "2,450",
+        "rate_percent": "",
+        "amount": "¥147,000",
+        "tax_code": ""
+      }
+    ],
+    "subtotal": "¥219,000",
+    "tax_amount": "¥21,900",
+    "total_amount": "¥240,900",
+    "tax_breakdown": [
+      {
+        "rate_percent": "10",
+        "base": "219,000",
+        "tax": "21,900"
+      }
+    ],
+    "handwritten_annotations": [
+      "受領 1/20 経理"
+    ],
+    "notes": [
+      "お振込先: 架空銀行 丸の内支店 普通 1234567"
+    ],
+    "suspicious_notes": [],
+    "confidence": {
+      "invoice_number": 1.0,
+      "issue_date": 1.0,
+      "due_date": 1.0,
+      "partner_name": 1.0,
+      "registration_no": 1.0
+    },
+    "evidence": {
+      "invoice_number": "SATO-260118",
+      "issue_date": "2026/01/18",
+      "due_date": "2026/03/31",
+      "partner_name": "有限会社佐藤商店",
+      "registration_no": "T2020002000202"
+    }
+  }
+}

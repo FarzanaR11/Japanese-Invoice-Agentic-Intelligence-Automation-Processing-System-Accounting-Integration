@@ -89,3 +89,39 @@ def normalize_name(name: str | None) -> str:
 def compact(text: str) -> str:
     """Whitespace-insensitive form used for evidence substring checks."""
     return re.sub(r"\s+", "", nfkc(text))
+
+
+_DASHES = "‐‑‒–—―−－ー"
+
+
+def normalize_invoice_number(value: str | None) -> str:
+    """NFKC, upper case, unify dash variants, drop spaces.
+
+    'YM－2026－0107' and 'ym-2026-0107' are the same invoice number. Used for the
+    duplicate content key; the *printed* form is what gets sent to the API.
+    """
+    if not value:
+        return ""
+    s = nfkc(value).upper()
+    for d in _DASHES:
+        s = s.replace(d, "-")
+    return re.sub(r"[\s・]", "", s)
+
+
+def content_key(partner_code: str | None, invoice_number: str | None,
+                issue_date: str | None, total_amount: int | None) -> str:
+    """Normalised identity of an invoice's *content*, independent of the file.
+
+    partner + invoice number + issue date + total. Two different files that
+    describe the same invoice collide here; the same file read twice also
+    collides. A file hash is deliberately NOT part of this: a re-scan of the same
+    invoice must still be caught as a duplicate.
+    """
+    import hashlib
+    raw = "|".join([
+        (partner_code or "").strip(),
+        normalize_invoice_number(invoice_number),
+        (issue_date or "").strip(),
+        "" if total_amount is None else str(total_amount),
+    ])
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]

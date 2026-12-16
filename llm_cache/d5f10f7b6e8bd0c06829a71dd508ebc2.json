@@ -1,0 +1,73 @@
+{
+  "key": "d5f10f7b6e8bd0c06829a71dd508ebc2",
+  "model": "gemini-3.5-flash-lite",
+  "file_sha256": "9e73f7a8693b6ab25d4335f6ffc15645ff795381ce654d5def6a634e4f763353",
+  "page": 1,
+  "prompt_version": "v1",
+  "created_utc": "2026-12-16T08:22:19+00:00",
+  "usage": {
+    "prompt_tokens": 1353,
+    "output_tokens": 593,
+    "thought_tokens": 0,
+    "image_tokens": 1092,
+    "total_tokens": 1946
+  },
+  "finish_reason": "STOP",
+  "response": {
+    "invoice_number": "YM-2026-0122",
+    "issue_date": "2026年1月22日",
+    "due_date": "2026年2月28日",
+    "partner_name": "ヤマダ製作所",
+    "registration_no": "T1010001000101",
+    "partner_address": "神奈川県横浜市港北区新横浜2-3-4",
+    "lines": [
+      {
+        "description": "表面処理加工",
+        "quantity": "200",
+        "unit": "個",
+        "unit_price": "340",
+        "rate_percent": "",
+        "amount": "68,000",
+        "tax_code": ""
+      },
+      {
+        "description": "特急対応費",
+        "quantity": "",
+        "unit": "式",
+        "unit_price": "",
+        "rate_percent": "",
+        "amount": "25,000",
+        "tax_code": ""
+      }
+    ],
+    "subtotal": "93,000",
+    "tax_amount": "9,300",
+    "total_amount": "102,300",
+    "tax_breakdown": [
+      {
+        "rate_percent": "10",
+        "base": "93,000",
+        "tax": "9,300"
+      }
+    ],
+    "handwritten_annotations": [],
+    "notes": [
+      "お振込先: 架空銀行 丸の内支店 普通 1234567"
+    ],
+    "suspicious_notes": [],
+    "confidence": {
+      "invoice_number": 1.0,
+      "issue_date": 1.0,
+      "due_date": 1.0,
+      "partner_name": 1.0,
+      "registration_no": 1.0
+    },
+    "evidence": {
+      "invoice_number": "YM-2026-0122",
+      "issue_date": "2026年1月22日",
+      "due_date": "2026年2月28日",
+      "partner_name": "ヤマダ製作所",
+      "registration_no": "T1010001000101"
+    }
+  }
+}

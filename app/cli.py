@@ -4,13 +4,28 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .config import settings
+from .extract_vision import STATS, reset_stats
 from .pipeline import analyse_file
+from .state import all_postings, connect, reset as reset_state
+
+CATEGORY = {
+    "posted": "auto_posted",
+    "already_posted": "auto_posted",
+    "queued_review": "needs_review",
+    "duplicate": "duplicate",
+    "blocked": "blocked",
+    "failed": "failed_or_uncertain",
+    "local_ahead_of_api": "failed_or_uncertain",
+    "approved_not_posted": "failed_or_uncertain",
+}
+CATEGORY_ORDER = ("auto_posted", "needs_review", "duplicate", "blocked", "failed_or_uncertain")
 
 
-def analyse(path: str) -> dict:
-    return analyse_file(path)
+def _money(v) -> str:
+    return f"{v:,}" if isinstance(v, int) else "-"
 
 
 def _print_human(result: dict) -> None:
@@ -21,52 +36,166 @@ def _print_human(result: dict) -> None:
     print(f"dates          issue {ex['issue_date']}   due {ex['due_date']}")
     print(f"lines          {len(ex['lines'])}")
     for i, l in enumerate(ex["lines"]):
-        amount = f"{l['amount']:>9,}" if l["amount"] is not None else "     None"
         print(f"  [{i}] {l['description']:<22} qty={l['quantity']!s:<5} unit={l['unit']!s:<3} "
-              f"price={l['unit_price']!s:<7} amount={amount} tax={l['tax_code']}")
-    print(f"printed        subtotal={ex['subtotal']:,}  tax={ex['tax_amount']:,}  total={ex['total_amount']:,}")
-
-    r = result["reconciliation"]
-    print("\n=== RECONCILIATION (recomputed, not copied) ===")
-    print(f"subtotal from lines   {r['subtotal_from_lines']:,}   printed {r['printed']['subtotal']:,}")
-    print(f"tax by code           {r['expected_tax_by_code']}   printed "
-          f"{ {t['code']: t['tax'] for t in ex['tax_breakdown'] if t.get('code')} }")
-    print(f"  expected tax        {r['expected_tax']:,}   printed {r['printed']['tax']:,}")
-    print(f"  expected total      {r['expected_total']:,}   printed {r['printed']['total']:,}")
+              f"price={l['unit_price']!s:<7} amount={_money(l['amount']):>10} tax={l['tax_code']}")
+    print(f"printed        subtotal={_money(ex['subtotal'])}  tax={_money(ex['tax_amount'])}  "
+          f"total={_money(ex['total_amount'])}")
 
     print("\n=== CHECKS ===")
     for c in result["checks"]:
-        print(f"  {c['name']:<12} {c['status'].upper():<5} {json.dumps(c['detail'], ensure_ascii=False)}")
+        print(f"  {c['name']:<10} {c['status'].upper():<5} {json.dumps(c['detail'], ensure_ascii=False)[:150]}")
 
     print("\n=== CRITICAL FIELDS ===")
     for name, info in result["critical_fields"].items():
-        mark = "OK  " if info["confirmed"] else "FAIL"
-        print(f"  {mark} {name:<15} source={info['source']:<26} {info['detail']}")
+        print(f"  {'OK  ' if info['confirmed'] else 'FAIL'} {name:<15} "
+              f"{info['source']:<45} {info['detail']}")
 
     d = result["decision"]
-    print("\n=== DECISION ===")
-    print(f"  state={d['state']}  auto_post={d['auto_post']}  reasons={d['reasons']}")
+    print(f"\n=== DECISION ===\n  state={d['state']}  auto_post={d['auto_post']}  "
+          f"reasons={d['reasons']}")
+
+
+def cmd_parse(args) -> int:
+    result = analyse_file(args.path)
+    if not args.json_only:
+        _print_human(result)
+        print("\n=== FULL JSON ===")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_batch(args) -> int:
+    from .batch import invoice_paths, run_batch
+
+    reset_stats()
+    paths = invoice_paths(args.dir)
+    if args.limit:
+        paths = paths[: args.limit]
+    rows = run_batch(paths, model=args.model, post=not args.no_post, db_path=args.db)
+
+    print(f"\n{'file':<16}{'invoice':<15}{'partner':<9}{'total':>11}  "
+          f"{'category':<20}{'action':<22}{'accounting_id':<12} reasons")
+    print("-" * 140)
+    for r in rows:
+        cat = CATEGORY.get(r["action"], "failed_or_uncertain")
+        print(f"{r['file']:<16}{(r['invoice_number'] or '-'):<15}"
+              f"{(r['partner_code'] or '-'):<9}{_money(r['total_amount']):>11}  "
+              f"{cat:<20}{r['action']:<22}{(r['accounting_id'] or '-'):<12}"
+              f"{','.join(r['reasons'])}")
+
+    print("\nCATEGORY TOTALS (mutually exclusive)")
+    counts = {c: 0 for c in CATEGORY_ORDER}
+    for r in rows:
+        counts[CATEGORY.get(r["action"], "failed_or_uncertain")] += 1
+    for c in CATEGORY_ORDER:
+        print(f"  {c:<20}{counts[c]:>3}")
+    print(f"  {'TOTAL':<20}{sum(counts.values()):>3}")
+
+    print("\nPER-FILE NOTES AND ANNOTATIONS")
+    for r in rows:
+        extra = list(r["notes"])
+        ann = r.get("annotations") or {}
+        if ann.get("detected"):
+            extra.append(f"bank_change_detected=true applied=false "
+                         f"policy='{ann['policy']}'")
+        detail = r.get("detail") or {}
+        if "printed_total_inconsistent" in detail:
+            d = detail["printed_total_inconsistent"]
+            extra.append(f"printed_total_inconsistent: printed {d['printed_subtotal']:,} + "
+                         f"tax {d['printed_tax']:,} != total {d['printed_total']:,}; the API can "
+                         f"only accept {d['api_expected_total']:,}")
+        if extra:
+            print(f"  {r['file']}")
+            for e in extra:
+                print(f"     - {e}")
+
+    print("\nMODEL CALLS THIS RUN")
+    errs = STATS["errors"]
+    n429 = sum(1 for e in errs if e.get("status") == 429)
+    print(f"  calls={STATS['calls']}  hits={STATS['hits']}  misses={STATS['misses']}  "
+          f"http_errors={len(errs)}  rate_limit_429={n429}")
+    for t in STATS["tokens"]:
+        print(f"    page {t['page']} key={t['key']} prompt={t['prompt_tokens']} "
+              f"image={t['image_tokens']} out={t['output_tokens']} "
+              f"think={t['thought_tokens']} total={t['total_tokens']}")
+    return 0
+
+
+def cmd_reconcile(args) -> int:
+    from .reconcile_state import reconcile_state
+
+    rec = reconcile_state(args.db)
+    print(json.dumps({k: v for k, v in rec.items()
+                      if k not in ("api_rows", "local_rows")}, ensure_ascii=False, indent=2))
+    print(f"\nAPI records: {rec['api_count']}   local posted: {rec['local_posted_count']}")
+    print(f"discrepancy: {rec['has_discrepancy']}")
+    return 1 if rec["has_discrepancy"] else 0
+
+
+def cmd_review(args) -> int:
+    from .review import ReviewRequest, decide_review
+
+    result = analyse_file(args.path)
+    req = ReviewRequest(file=Path(args.path).name, action=args.action,
+                        reviewer=args.reviewer, reason=args.reason,
+                        approved_total=args.amount)
+    out = decide_review(result, req, dry_run=not args.apply, db_path=args.db)
+    print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_reset(args) -> int:
+    conn = connect(args.db)
+    reset_state(conn)
+    print(f"local state cleared ({args.db or 'out/app.db'})")
+    return 0
+
+
+def cmd_state(args) -> int:
+    conn = connect(args.db)
+    print(json.dumps(all_postings(conn), ensure_ascii=False, indent=2, default=str))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     parser = argparse.ArgumentParser(prog="python -m app.cli")
+    parser.add_argument("--db", default=None, help="local state database (default out/app.db)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_parse = sub.add_parser("parse", help="extract, verify and decide for one file")
-    p_parse.add_argument("path")
-    p_parse.add_argument("--json-only", action="store_true")
+    p = sub.add_parser("parse", help="extract, verify and decide for one file")
+    p.add_argument("path")
+    p.add_argument("--json-only", action="store_true")
+    p.set_defaults(func=cmd_parse)
+
+    p = sub.add_parser("batch", help="run every invoice and post the approved ones")
+    p.add_argument("--dir", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--no-post", action="store_true")
+    p.add_argument("--limit", type=int, default=None)
+    p.set_defaults(func=cmd_batch)
+
+    p = sub.add_parser("reconcile", help="compare local audit trail with the API")
+    p.set_defaults(func=cmd_reconcile)
+
+    p = sub.add_parser("review", help="record a human decision (dry run unless --apply)")
+    p.add_argument("path")
+    p.add_argument("--action", required=True,
+                   choices=["approve_corrected_amount", "return_to_supplier"])
+    p.add_argument("--reviewer", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--amount", type=int, default=None)
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(func=cmd_review)
+
+    p = sub.add_parser("reset-state", help="clear local state (demo only)")
+    p.set_defaults(func=cmd_reset)
+
+    p = sub.add_parser("state", help="dump local postings")
+    p.set_defaults(func=cmd_state)
 
     args = parser.parse_args(argv)
-
-    if args.command == "parse":
-        result = analyse(args.path)
-        if not args.json_only:
-            _print_human(result)
-            print("\n=== FULL JSON ===")
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-    return 2
+    return args.func(args)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,9 @@ class Settings:
     max_model_calls: int = _int("MAX_MODEL_CALLS_PER_RUN", 25)
     critical_confidence: float = _float("CRITICAL_CONFIDENCE", 0.85)
     gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    gemini_model_final: str = os.environ.get("GEMINI_MODEL_FINAL", "gemini-3.5-flash")
+    # reserved for exactly one final-quality pass on the 12 fixtures; not used by
+    # the batch, the CLI or the tests
+    gemini_model_final: str = os.environ.get("GEMINI_MODEL_FINAL", "gemini-3.6-flash")
 
     @property
     def has_key(self) -> bool:

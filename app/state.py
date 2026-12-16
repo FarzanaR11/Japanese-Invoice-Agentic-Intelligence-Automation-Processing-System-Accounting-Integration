@@ -1,0 +1,152 @@
+"""Local state: what the pipeline decided, what it posted, what a human decided.
+
+SQLite at out/app.db (gitignored). This is the audit trail, and it is the
+authority on "did we already post this invoice" — the mock API keeps records in
+memory only, so it can lose them.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import ROOT
+
+DB_PATH = ROOT / "out" / "app.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    file             TEXT PRIMARY KEY,
+    file_sha256      TEXT NOT NULL,
+    partner_code     TEXT,
+    invoice_number   TEXT,
+    issue_date       TEXT,
+    total_amount     INTEGER,
+    content_key      TEXT NOT NULL,
+    extraction_method TEXT,
+    state            TEXT NOT NULL,
+    reasons          TEXT NOT NULL,
+    decision_json    TEXT NOT NULL,
+    first_seen_at    TEXT NOT NULL,
+    last_run_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS postings (
+    content_key      TEXT PRIMARY KEY,
+    file             TEXT NOT NULL,
+    partner_code     TEXT NOT NULL,
+    invoice_number   TEXT NOT NULL,
+    accounting_id    TEXT,
+    status           TEXT NOT NULL,        -- posted | rejected_duplicate | rejected_other | conflict
+    http_status      INTEGER,
+    payload          TEXT NOT NULL,
+    response         TEXT,
+    posted_at        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    file             TEXT NOT NULL,
+    action           TEXT NOT NULL,        -- approve_corrected_amount | return_to_supplier
+    reviewer         TEXT NOT NULL,        -- self-declared; no authentication exists
+    reason           TEXT NOT NULL,
+    original_total   INTEGER,
+    approved_total   INTEGER,
+    revalidation     TEXT,
+    posted           INTEGER NOT NULL DEFAULT 0,
+    accounting_id    TEXT,
+    created_at       TEXT NOT NULL
+);
+"""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def connect(path: str | Path | None = None) -> sqlite3.Connection:
+    p = Path(path) if path else DB_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(p)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def record_document(conn: sqlite3.Connection, *, file: str, file_sha256: str,
+                    partner_code: str | None, invoice_number: str | None,
+                    issue_date: str | None, total_amount: int | None,
+                    content_key: str, extraction_method: str, state: str,
+                    reasons: list[str], decision: dict) -> None:
+    ts = now()
+    existing = conn.execute("SELECT first_seen_at FROM documents WHERE file = ?",
+                            (file,)).fetchone()
+    conn.execute(
+        """INSERT INTO documents (file, file_sha256, partner_code, invoice_number, issue_date,
+                                  total_amount, content_key, extraction_method, state, reasons,
+                                  decision_json, first_seen_at, last_run_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(file) DO UPDATE SET
+              file_sha256=excluded.file_sha256, partner_code=excluded.partner_code,
+              invoice_number=excluded.invoice_number, issue_date=excluded.issue_date,
+              total_amount=excluded.total_amount, content_key=excluded.content_key,
+              extraction_method=excluded.extraction_method, state=excluded.state,
+              reasons=excluded.reasons, decision_json=excluded.decision_json,
+              last_run_at=excluded.last_run_at""",
+        (file, file_sha256, partner_code, invoice_number, issue_date, total_amount,
+         content_key, extraction_method, state, json.dumps(reasons, ensure_ascii=False),
+         json.dumps(decision, ensure_ascii=False), existing["first_seen_at"] if existing else ts, ts),
+    )
+    conn.commit()
+
+
+def get_posting(conn: sqlite3.Connection, content_key: str) -> dict | None:
+    row = conn.execute("SELECT * FROM postings WHERE content_key = ?",
+                       (content_key,)).fetchone()
+    return dict(row) if row else None
+
+
+def record_posting(conn: sqlite3.Connection, *, content_key: str, file: str,
+                   partner_code: str, invoice_number: str, accounting_id: str | None,
+                   status: str, http_status: int | None, payload: dict,
+                   response: dict | None) -> None:
+    conn.execute(
+        """INSERT INTO postings (content_key, file, partner_code, invoice_number,
+                                 accounting_id, status, http_status, payload, response, posted_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(content_key) DO UPDATE SET
+             accounting_id=excluded.accounting_id, status=excluded.status,
+             http_status=excluded.http_status, response=excluded.response,
+             posted_at=excluded.posted_at""",
+        (content_key, file, partner_code, invoice_number, accounting_id, status,
+         http_status, json.dumps(payload, ensure_ascii=False),
+         json.dumps(response, ensure_ascii=False) if response else None, now()),
+    )
+    conn.commit()
+
+
+def record_review(conn: sqlite3.Connection, *, file: str, action: str, reviewer: str,
+                  reason: str, original_total: int | None, approved_total: int | None,
+                  revalidation: dict, posted: bool, accounting_id: str | None) -> int:
+    cur = conn.execute(
+        """INSERT INTO reviews (file, action, reviewer, reason, original_total,
+                                approved_total, revalidation, posted, accounting_id, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (file, action, reviewer, reason, original_total, approved_total,
+         json.dumps(revalidation, ensure_ascii=False), int(posted), accounting_id, now()),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def all_postings(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM postings ORDER BY posted_at")]
+
+
+def all_documents(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM documents ORDER BY file")]
+
+
+def reset(conn: sqlite3.Connection) -> None:
+    for table in ("documents", "postings", "reviews"):
+        conn.execute(f"DELETE FROM {table}")
+    conn.commit()

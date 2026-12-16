@@ -10,10 +10,12 @@ import hashlib
 from pathlib import Path
 
 from .config import settings
+from .annotations import bank_change_detected
 from .decide import confirm_critical, decide, format_valid_invoice_number
 from .extract_textlayer import parse_pdf
 from .extract_vision import extract_page, prepare_image, rasterise, CacheMiss
 from .ingest import classify
+from .normalize import content_key
 from .normalize_vision import normalize_vision
 from .partners import fetch_partners, match_partner
 from .validate import (check_duplicate, check_evidence, check_identity, fetch_rates,
@@ -94,12 +96,18 @@ def prefix_status_for(doc: dict, match, registered: list[dict]) -> str:
     return "match" if prefix in prefixes else "mismatch"
 
 
-def analyse_file(path: str | Path, model: str | None = None) -> dict:
+def analyse_file(path: str | Path, model: str | None = None,
+                 registered: list[dict] | None = None,
+                 own_postings: dict[str, str] | None = None) -> dict:
+    """`own_postings` maps content_key -> file we previously posted. It lets a
+    replay of the same file be reported as 'already posted' while a *different*
+    file describing the same invoice stays a duplicate."""
     doc = extract_document(path, model=model)
 
     partners = fetch_partners()
     rates = fetch_rates()
-    registered = registered_invoices()
+    if registered is None:
+        registered = registered_invoices()
 
     match = match_partner(doc["partner"]["printed_name"],
                           doc["partner"]["registration_no"], partners)
@@ -107,7 +115,7 @@ def analyse_file(path: str | Path, model: str | None = None) -> dict:
     checks, recon = reconcile(doc, rates)
     checks.append(check_identity(doc, match))
     checks.append(check_evidence(doc))
-    checks.append(check_duplicate(doc, match))
+    checks.append(check_duplicate(doc, match, registered))
     by_name = {c.name: c for c in checks}
 
     confirmations = confirm_critical(
@@ -115,12 +123,26 @@ def analyse_file(path: str | Path, model: str | None = None) -> dict:
         threshold=settings.critical_confidence,
         prefix_status=prefix_status_for(doc, match, registered),
     )
-    decision = decide(doc, match, checks, confirmations)
+    annotations = bank_change_detected(doc)
+    decision = decide(doc, match, checks, confirmations, annotations)
+
+    partner_code = match.partner["partner_code"] if match.partner else None
+    key = content_key(partner_code, doc.get("invoice_number"),
+                      doc.get("issue_date"), doc.get("total_amount"))
+
+    if decision.state == "duplicate" and own_postings:
+        if own_postings.get(key) == Path(path).name:
+            # the same file we already posted: idempotent replay, not a new duplicate
+            decision.state = "already_posted"
+            decision.reasons = ["already_posted"]
+            decision.auto_post = False
+            decision.detail["already_posted"] = {
+                "content_key": key, "posted_from": Path(path).name}
 
     return {
         "extraction": {k: v for k, v in doc.items() if not k.startswith("_")},
         "partner_match": {
-            "partner_code": match.partner["partner_code"] if match.partner else None,
+            "partner_code": partner_code,
             "method": match.method,
             "confirmed": match.confirmed,
             "detail": match.detail,
@@ -128,10 +150,13 @@ def analyse_file(path: str | Path, model: str | None = None) -> dict:
         "checks": [c.as_dict() for c in checks],
         "reconciliation": recon,
         "critical_fields": confirmations,
+        "annotations": annotations,
+        "content_key": key,
         "decision": {
             "state": decision.state,
             "auto_post": decision.auto_post,
             "reasons": decision.reasons,
+            "detail": decision.detail,
         },
         "invoice_number_format_valid": format_valid_invoice_number(doc.get("invoice_number")),
     }

@@ -1,0 +1,74 @@
+{
+  "key": "7da45c5f19435dedaf51511f800ac3e6",
+  "model": "gemini-3.5-flash-lite",
+  "file_sha256": "678b89743f76d18ee21a2d6c046419411d2b10013ad1c2bf7abf211ecf57b310",
+  "page": 1,
+  "prompt_version": "v1",
+  "created_utc": "2026-12-16T08:24:01+00:00",
+  "usage": {
+    "prompt_tokens": 1353,
+    "output_tokens": 625,
+    "thought_tokens": 0,
+    "image_tokens": 1092,
+    "total_tokens": 1978
+  },
+  "finish_reason": "STOP",
+  "response": {
+    "invoice_number": "SSL-2026-0203",
+    "issue_date": "2026年2月3日",
+    "due_date": "2026年3月31日",
+    "partner_name": "新星ロジスティクス株式会社",
+    "registration_no": "T9090009000909",
+    "partner_address": "千葉県船橋市浜町2-1-1",
+    "lines": [
+      {
+        "description": "倉庫保管料（1月分）",
+        "quantity": "",
+        "unit": "式",
+        "unit_price": "",
+        "rate_percent": "",
+        "amount": "120,000",
+        "tax_code": ""
+      },
+      {
+        "description": "入出庫作業",
+        "quantity": "340",
+        "unit": "件",
+        "unit_price": "220",
+        "rate_percent": "",
+        "amount": "74,800",
+        "tax_code": ""
+      }
+    ],
+    "subtotal": "194,800",
+    "tax_amount": "19,480",
+    "total_amount": "214,280",
+    "tax_breakdown": [
+      {
+        "rate_percent": "10",
+        "base": "194,800",
+        "tax": "19,480"
+      }
+    ],
+    "handwritten_annotations": [],
+    "notes": [
+      "お支払期日: 2026年3月31日",
+      "お振込先: 架空銀行 丸の内支店 普通 1234567"
+    ],
+    "suspicious_notes": [],
+    "confidence": {
+      "invoice_number": 1.0,
+      "issue_date": 1.0,
+      "due_date": 1.0,
+      "partner_name": 1.0,
+      "registration_no": 1.0
+    },
+    "evidence": {
+      "invoice_number": "SSL-2026-0203",
+      "issue_date": "2026年2月3日",
+      "due_date": "2026年3月31日",
+      "partner_name": "新星ロジスティクス株式会社",
+      "registration_no": "T9090009000909"
+    }
+  }
+}

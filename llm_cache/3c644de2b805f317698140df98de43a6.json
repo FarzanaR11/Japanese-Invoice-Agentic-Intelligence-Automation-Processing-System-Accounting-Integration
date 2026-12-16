@@ -1,0 +1,73 @@
+{
+  "key": "3c644de2b805f317698140df98de43a6",
+  "model": "gemini-3.5-flash-lite",
+  "file_sha256": "e23134068c7d25e5ff08b3637b539fae94cff4cba4b3a11121326887173b9e41",
+  "page": 1,
+  "prompt_version": "v1",
+  "created_utc": "2026-12-16T08:24:05+00:00",
+  "usage": {
+    "prompt_tokens": 1353,
+    "output_tokens": 589,
+    "thought_tokens": 0,
+    "image_tokens": 1092,
+    "total_tokens": 1942
+  },
+  "finish_reason": "STOP",
+  "response": {
+    "invoice_number": "SATO-260205",
+    "issue_date": "令和8年2月5日",
+    "due_date": "令和8年3月31日",
+    "partner_name": "有限会社佐藤商店",
+    "registration_no": "T2020002000202",
+    "partner_address": "埼玉県さいたま市大宮区桜木町3-4-5",
+    "lines": [
+      {
+        "description": "清掃用品一式",
+        "quantity": "",
+        "unit": "式",
+        "unit_price": "",
+        "rate_percent": "",
+        "amount": "34,500",
+        "tax_code": ""
+      },
+      {
+        "description": "トイレットペーパー",
+        "quantity": "40",
+        "unit": "箱",
+        "unit_price": "1,980",
+        "rate_percent": "",
+        "amount": "79,200",
+        "tax_code": ""
+      }
+    ],
+    "subtotal": "113,700",
+    "tax_amount": "11,370",
+    "total_amount": "125,070",
+    "tax_breakdown": [
+      {
+        "rate_percent": "10",
+        "base": "113,700",
+        "tax": "11,370"
+      }
+    ],
+    "handwritten_annotations": [],
+    "notes": [
+      "お振込先: 架空銀行 丸の内支店 普通 1234567"
+    ],
+    "suspicious_notes": [],
+    "confidence": {
+      "invoice_number": 1.0,
+      "issue_date": 1.0,
+      "due_date": 1.0,
+      "partner_name": 1.0,
+      "registration_no": 1.0
+    },
+    "evidence": {
+      "invoice_number": "SATO-260205",
+      "issue_date": "令和8年2月5日",
+      "due_date": "令和8年3月31日",
+      "partner_name": "有限会社佐藤商店",
+      "registration_no": "T2020002000202"
+    }
+  }
+}

@@ -1,4 +1,8 @@
-"""Decision gate. Auto-post only when every critical field is independently confirmed."""
+"""Decision gate. Auto-post only when every critical field is independently confirmed.
+
+Categories are mutually exclusive and exhaustive:
+  approved | blocked | duplicate | needs_review
+"""
 from __future__ import annotations
 
 import re
@@ -6,10 +10,17 @@ from dataclasses import dataclass, field
 
 CRITICAL_FIELDS = ("supplier", "invoice_number", "issue_date", "subtotal", "tax_amount", "total_amount")
 
-INVOICE_NO_PATTERN = re.compile(r"^[A-Z]{2,6}-\d{2,4}-\d{3,4}$")
+INVOICE_NO_PATTERN = re.compile(r"^[A-Z][A-Z0-9]{1,7}-\d{2,8}(?:-\d{2,8})?$")
 
 
 def format_valid_invoice_number(value: str | None) -> bool:
+    """Shape check, not a house-style check.
+
+    Accepts PREFIX-DIGITS and PREFIX-DIGITS-DIGITS: YM-2026-0107, OSK-26-0128,
+    MIT-2026-014, SATO-260118. Rejects anything with spaces, slashes, kana or no
+    alphabetic prefix. An over-strict pattern would hold legitimate invoices in
+    review forever, which is a gate failure too.
+    """
     return bool(value and INVOICE_NO_PATTERN.match(value))
 
 
@@ -23,6 +34,7 @@ class Decision:
     reasons: list[str] = field(default_factory=list)
     confirmations: dict = field(default_factory=dict)
     auto_post: bool = False
+    detail: dict = field(default_factory=dict)
 
 
 def confirm_critical(doc: dict, match, checks_by_name: dict, threshold: float = 0.85,
@@ -71,24 +83,51 @@ def confirm_critical(doc: dict, match, checks_by_name: dict, threshold: float = 
             "detail": f"{issue} (confidence {date_conf:.2f}, parses={issue is not None})",
         }
 
-    money_ok = (checks_by_name["subtotal"].status == "pass"
-                and checks_by_name["tax"].status == "pass"
-                and checks_by_name["total"].status == "pass")
+    money_ok = all(checks_by_name[n].status == "pass" for n in ("subtotal", "tax", "total"))
     for f in ("subtotal", "tax_amount", "total_amount"):
         conf[f] = {"confirmed": money_ok, "source": "reconciliation", "detail": doc.get(f)}
 
     return conf
 
 
-def decide(doc: dict, match, checks: list, confirmations: dict) -> Decision:
+def decide(doc: dict, match, checks: list, confirmations: dict,
+           annotations: dict | None = None) -> Decision:
     reasons: list[str] = []
+    detail: dict = {}
 
     for c in checks:
+        d = c.detail or {}
+        if c.name == "total" and d.get("printed_total_inconsistent"):
+            reasons.append("printed_total_inconsistent")
+            detail["printed_total_inconsistent"] = {
+                "printed_subtotal": doc.get("subtotal"),
+                "printed_tax": doc.get("tax_amount"),
+                "printed_total": d.get("received"),
+                "api_expected_total": d.get("expected"),
+                "half_up_total": d.get("half_up_total"),
+                "delta_vs_api": d.get("delta"),
+                "document_self_consistent": d.get("document_self_consistent"),
+            }
+            continue
+        if d.get("supplier_rounding_differs"):
+            reasons.append("supplier_rounding_differs")
+            detail["supplier_rounding_differs"] = {
+                "method": "half_up", "expected": d.get("expected"),
+                "received": d.get("received"),
+            }
+            continue
+        if c.name == "duplicate":
+            if c.status == "fail":
+                reasons.append("duplicate_invoice")
+            elif c.status == "warn":
+                reasons.append("possible_revision")
+            continue
+        if c.name == "identity" and c.status == "fail":
+            reasons.append("partner_not_in_master" if match.partner is None
+                           else "partner_unconfirmed")
+            continue
         if c.status == "fail":
-            if c.name == "total" and c.detail.get("supplier_rounding_differs"):
-                reasons.append("supplier_rounding_differs")
-            else:
-                reasons.append(f"{c.name}_failed")
+            reasons.append(f"{c.name}_failed")
         elif c.status == "warn" and c.name != "evidence":
             reasons.append(f"{c.name}_warning")
 
@@ -99,9 +138,20 @@ def decide(doc: dict, match, checks: list, confirmations: dict) -> Decision:
     if doc.get("suspicious_notes"):
         reasons.append("suspicious_note")
 
+    ann = annotations if annotations is not None else {"detected": False}
+    if ann.get("detected"):
+        # a changed bank detail is never applied; it only stops the pipeline
+        detail["bank_change"] = ann
+        if "suspicious_note" not in reasons:
+            reasons.append("suspicious_note")
+
     if doc.get("warnings"):
         reasons.extend(f"parser:{w}" for w in doc["warnings"])
 
+    if match.partner is None:
+        return Decision("blocked", reasons or ["partner_not_in_master"], confirmations, False, detail)
+    if any(c.name == "duplicate" and c.status == "fail" for c in checks):
+        return Decision("duplicate", reasons, confirmations, False, detail)
     if reasons:
-        return Decision("needs_review", reasons, confirmations, auto_post=False)
-    return Decision("approved", [], confirmations, auto_post=True)
+        return Decision("needs_review", reasons, confirmations, False, detail)
+    return Decision("approved", [], confirmations, True, detail)

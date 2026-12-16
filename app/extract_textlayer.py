@@ -22,6 +22,7 @@ INVOICE_NO_RE = re.compile(r"[A-Z]{2,6}-\d{2,4}-\d{3,4}")
 class Row:
     y: float
     words: list
+    page: int = 1
 
     @property
     def text(self) -> str:
@@ -119,6 +120,10 @@ def parse_pdf(path: str | Path) -> dict:
         all_rows.extend(rows)
         page_texts.append(nfkc(page.get_text()))
 
+    for pi, rows in enumerate(page_rows, start=1):
+        for r in rows:
+            r.page = pi
+
     page_width = pages[0].rect.width
     first = page_rows[0]
 
@@ -142,13 +147,13 @@ def parse_pdf(path: str | Path) -> dict:
             "text": value.strip(), "page": 1, "bbox": _bbox(words or issue_row.words),
             "source": "text_layer"}
 
-    due_row = _row_after_label(first, "お支払期日")
+    due_row = _row_after_label(all_rows, "お支払期日")
     if due_row:
         value, words = _value_after_label(due_row, "お支払期日")
         d = parse_date(value)
         header["due_date"] = d.isoformat() if d else None
         header["evidence"]["due_date"] = {
-            "text": value.strip(), "page": 1, "bbox": _bbox(words or due_row.words),
+            "text": value.strip(), "page": due_row.page, "bbox": _bbox(words or due_row.words),
             "source": "text_layer"}
 
     reg_row = _row_after_label(first, "登録番号")
@@ -203,45 +208,48 @@ def parse_pdf(path: str | Path) -> dict:
 
     desc_limit = (columns["qty"][0] - 3) if "qty" in columns else 300.0
 
-    subtotal_row = None
-    for r in first:
-        if r.words and r.words[0][4] == "小計" and r.y > header_row.y:
-            subtotal_row = r
-            break
-    end_y = subtotal_row.y if subtotal_row else page_width * 10
-
+    # --- line items, one pass per page: a continuation page repeats the header
     lines: list[dict] = []
-    for r in first:
-        if r.y <= header_row.y + 1 or r.y >= end_y:
+    for pi, rows in enumerate(page_rows, start=1):
+        page_header = next((r for r in rows
+                            if any(w[4].startswith("品名") for w in r.words)), None)
+        if page_header is None:
             continue
-        buckets: dict[str, list] = {k: [] for k in ("desc", "qty", "unit", "price", "rate", "amount")}
-        for w in r.words:
-            if w[0] < desc_limit:
-                buckets["desc"].append(w)
+        page_end = next((r.y for r in rows
+                         if r.words and r.words[0][4] in ("小計", "消費税")
+                         and r.y > page_header.y), float("inf"))
+        for r in rows:
+            if r.y <= page_header.y + 1 or r.y >= page_end:
                 continue
-            centre = (w[0] + w[2]) / 2
-            key = min(columns, key=lambda k: abs(centre - col_center(k)))
-            buckets[key].append(w)
+            buckets: dict[str, list] = {k: [] for k in ("desc", "qty", "unit", "price", "rate", "amount")}
+            for w in r.words:
+                if w[0] < desc_limit:
+                    buckets["desc"].append(w)
+                    continue
+                centre = (w[0] + w[2]) / 2
+                key = min(columns, key=lambda k: abs(centre - col_center(k)))
+                buckets[key].append(w)
 
-        amount = parse_money("".join(w[4] for w in buckets["amount"]))
-        if amount is None:
-            continue
-        qty = parse_money("".join(w[4] for w in buckets["qty"])) if buckets["qty"] else None
-        price = parse_money("".join(w[4] for w in buckets["price"])) if buckets["price"] else None
-        rate = parse_rate("".join(w[4] for w in buckets["rate"])) if buckets["rate"] else None
-        description = " ".join(w[4] for w in buckets["desc"]).strip()
-        if not description:
-            continue
-        lines.append({
-            "description": description,
-            "quantity": qty,
-            "unit": "".join(w[4] for w in buckets["unit"]) or None,
-            "unit_price": price,
-            "amount": amount,
-            "rate_percent": rate,
-            "tax_code": tax_code_for_rate(rate),
-            "evidence_bbox": _bbox(r.words),
-        })
+            amount = parse_money("".join(w[4] for w in buckets["amount"]))
+            if amount is None:
+                continue
+            qty = parse_money("".join(w[4] for w in buckets["qty"])) if buckets["qty"] else None
+            price = parse_money("".join(w[4] for w in buckets["price"])) if buckets["price"] else None
+            rate = parse_rate("".join(w[4] for w in buckets["rate"])) if buckets["rate"] else None
+            description = " ".join(w[4] for w in buckets["desc"]).strip()
+            if not description:
+                continue
+            lines.append({
+                "description": description,
+                "quantity": qty,
+                "unit": "".join(w[4] for w in buckets["unit"]) or None,
+                "unit_price": price,
+                "amount": amount,
+                "rate_percent": rate,
+                "tax_code": tax_code_for_rate(rate),
+                "page": pi,
+                "evidence_bbox": _bbox(r.words),
+            })
 
     # --- totals and tax -------------------------------------------------
     def rightmost_money(row: Row | None) -> int | None:
@@ -250,9 +258,11 @@ def parse_pdf(path: str | Path) -> dict:
         mw = _money_words(row)
         return parse_money(mw[-1][4]) if mw else None
 
+    subtotal_row = next((r for r in all_rows
+                         if r.words and r.words[0][4] == "小計"), None)
     subtotal = rightmost_money(subtotal_row)
 
-    tax_rows = [r for r in first if any(w[4].startswith("消費税") for w in r.words) and r.y > (subtotal_row.y if subtotal_row else 0)]
+    tax_rows = [r for r in all_rows if any(w[4].startswith("消費税") for w in r.words) and r.y > (subtotal_row.y if subtotal_row else 0)]
     tax_breakdown = []
     for r in tax_rows:
         joined = "".join(w[4] for w in r.words)
@@ -264,7 +274,7 @@ def parse_pdf(path: str | Path) -> dict:
                               "base": base, "tax": tax})
 
     total_row = None
-    for r in first:
+    for r in all_rows:
         if any(w[4] == "合計" for w in r.words) and (subtotal_row is None or r.y > subtotal_row.y):
             total_row = r
             break

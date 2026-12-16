@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 import httpx
 
 from .config import settings
-from .normalize import compact
+from .normalize import compact, content_key, normalize_invoice_number
 
 
 @dataclass
@@ -18,6 +18,11 @@ class Check:
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+def _half_up(value: float) -> int:
+    """Round half away from zero. Not Python's banker's rounding."""
+    return int(math.floor(value + 0.5)) if value >= 0 else -int(math.floor(-value + 0.5))
 
 
 def fetch_rates() -> dict[str, float]:
@@ -51,8 +56,14 @@ def reconcile(doc: dict, rates: dict[str, float]) -> tuple[list[Check], dict]:
     checks.append(Check("line_math", "fail" if bad else "pass",
                         {"violations": bad, "lines_checked": len(lines)}))
 
-    # 2. subtotal
-    subtotal_from_lines = sum(l["amount"] for l in lines)
+    # 2. subtotal. A line whose amount did not parse is a hard failure, not a
+    # crash: the batch must route it to review like any other bad extraction.
+    missing_amount = [i for i, l in enumerate(lines) if not isinstance(l.get("amount"), int)]
+    if missing_amount:
+        checks.append(Check("line_amounts", "fail", {
+            "lines_without_amount": missing_amount,
+            "descriptions": [lines[i]["description"] for i in missing_amount]}))
+    subtotal_from_lines = sum(l["amount"] for l in lines if isinstance(l.get("amount"), int))
     checks.append(Check("subtotal",
                         "pass" if subtotal_from_lines == doc.get("subtotal") else "fail",
                         {"expected": subtotal_from_lines, "received": doc.get("subtotal")}))
@@ -61,6 +72,8 @@ def reconcile(doc: dict, rates: dict[str, float]) -> tuple[list[Check], dict]:
     by_code: dict[str, int] = {}
     unknown = []
     for l in lines:
+        if not isinstance(l.get("amount"), int):
+            continue
         code = l.get("tax_code")
         if code not in rates:
             unknown.append(code)
@@ -68,31 +81,55 @@ def reconcile(doc: dict, rates: dict[str, float]) -> tuple[list[Check], dict]:
         by_code[code] = by_code.get(code, 0) + l["amount"]
     expected_tax_by_code = {c: math.floor(b * rates[c]) for c, b in by_code.items()}
     expected_tax = sum(expected_tax_by_code.values())
+    rounded_tax_by_code = {c: _half_up(b * rates[c]) for c, b in by_code.items()}
+    rounded_tax = sum(rounded_tax_by_code.values())
     printed_tax_by_code = {t["code"]: t["tax"] for t in doc.get("tax_breakdown", []) if t.get("code")}
     printed_bases = {t["code"]: t.get("base") for t in doc.get("tax_breakdown", []) if t.get("code")}
 
     tax_ok = (not unknown) and expected_tax_by_code == printed_tax_by_code
     base_ok = all(printed_bases.get(c) in (None, by_code.get(c)) for c in expected_tax_by_code)
+    # A supplier that rounds half-up instead of flooring is a *method* difference:
+    # the document is internally consistent, the API's arithmetic is stricter.
+    # That is the only thing supplier_rounding_differs may be used for.
+    supplier_rounds = (not tax_ok) and printed_tax_by_code == rounded_tax_by_code
+    tax_detail = {"expected_by_code": expected_tax_by_code,
+                  "printed_by_code": printed_tax_by_code,
+                  "bases_from_lines": by_code,
+                  "printed_bases": printed_bases,
+                  "half_up_by_code": rounded_tax_by_code,
+                  "unknown_codes": unknown}
+    if supplier_rounds:
+        tax_detail["supplier_rounding_differs"] = True
+        tax_detail["supplier_rounding_method"] = "half_up"
     checks.append(Check("tax", "fail" if (unknown or not tax_ok) else ("warn" if not base_ok else "pass"),
-                        {"expected_by_code": expected_tax_by_code,
-                         "printed_by_code": printed_tax_by_code,
-                         "bases_from_lines": by_code,
-                         "printed_bases": printed_bases,
-                         "unknown_codes": unknown}))
+                        tax_detail))
 
     # 4. total
     by_name = {c.name: c for c in checks}
-    expected_total = subtotal_from_lines + expected_tax
-    total_ok = expected_total == doc.get("total_amount")
-    total_detail = {"expected": expected_total, "received": doc.get("total_amount")}
-    if not total_ok and isinstance(doc.get("total_amount"), int):
-        delta = doc["total_amount"] - expected_total
+    printed_total = doc.get("total_amount")
+    printed_tax = doc.get("tax_amount")
+    expected_total = subtotal_from_lines + expected_tax          # what the API demands
+    total_ok = expected_total == printed_total
+    total_detail = {"expected": expected_total, "received": printed_total,
+                    "half_up_total": subtotal_from_lines + rounded_tax}
+
+    if not total_ok and isinstance(printed_total, int):
+        delta = printed_total - expected_total
         total_detail["delta"] = delta
-        # a supplier that rounds the tax on the total (rather than flooring per
-        # code, as the API does) lands here: 1-2 yen out, everything else clean
-        if (abs(delta) <= 2 and by_name["subtotal"].status == "pass"
-                and by_name["tax"].status == "pass"):
+        # Does the *document's own* arithmetic add up? total == subtotal + printed tax.
+        doc_consistent = (isinstance(printed_tax, int)
+                          and printed_total == subtotal_from_lines + printed_tax)
+        total_detail["document_self_consistent"] = doc_consistent
+        if doc_consistent and supplier_rounds:
             total_detail["supplier_rounding_differs"] = True
+        elif doc_consistent and printed_total == subtotal_from_lines + rounded_tax:
+            total_detail["supplier_rounding_differs"] = True
+        else:
+            # the printed tax line and the printed total do not agree with each
+            # other under *any* rounding rule. The document contradicts itself.
+            total_detail["printed_total_inconsistent"] = True
+            total_detail["reason"] = ("printed total does not equal subtotal plus the "
+                                      "printed tax line")
     checks.append(Check("total", "pass" if total_ok else "fail", total_detail))
 
     # 5. dates
@@ -112,6 +149,9 @@ def reconcile(doc: dict, rates: dict[str, float]) -> tuple[list[Check], dict]:
         "expected_tax_by_code": expected_tax_by_code,
         "expected_tax": expected_tax,
         "expected_total": expected_total,
+        "half_up_tax_by_code": rounded_tax_by_code,
+        "half_up_tax": rounded_tax,
+        "half_up_total": subtotal_from_lines + rounded_tax,
         "printed": {"subtotal": doc.get("subtotal"), "tax": doc.get("tax_amount"),
                     "total": doc.get("total_amount")},
     }
@@ -149,14 +189,52 @@ def check_evidence(doc: dict) -> Check:
     return Check("evidence", status, results)
 
 
-def check_duplicate(doc: dict, match) -> Check:
+def check_duplicate(doc: dict, match, registered: list[dict] | None = None) -> Check:
+    """Duplicate detection on the normalised content key, never on the file hash.
+
+    key = partner_code + normalised invoice number + issue date + total amount.
+    A re-scan of the same invoice is a duplicate even though its bytes differ.
+    """
     if match.partner is None:
         return Check("duplicate", "pass", {"skipped": "no partner code to match"})
-    existing = registered_invoices()
-    hit = [r for r in existing
-           if r["partner_code"] == match.partner["partner_code"]
-           and r["invoice_number"] == doc.get("invoice_number")]
-    if hit:
-        return Check("duplicate", "fail",
-                     {"reason": "already registered", "accounting_id": hit[0].get("accounting_id")})
-    return Check("duplicate", "pass", {"registered_count": len(existing)})
+
+    existing = registered if registered is not None else registered_invoices()
+    partner_code = match.partner["partner_code"]
+    key = content_key(partner_code, doc.get("invoice_number"),
+                      doc.get("issue_date"), doc.get("total_amount"))
+    number = normalize_invoice_number(doc.get("invoice_number"))
+
+    compared = []
+    for r in existing:
+        rk = content_key(r["partner_code"], r["invoice_number"], r["issue_date"],
+                         r["total_amount"])
+        same_partner_number = (r["partner_code"] == partner_code
+                               and normalize_invoice_number(r["invoice_number"]) == number)
+        compared.append({
+            "accounting_id": r.get("accounting_id"),
+            "partner_code": r["partner_code"],
+            "invoice_number": r["invoice_number"],
+            "issue_date": r["issue_date"],
+            "total_amount": r["total_amount"],
+            "content_key": rk,
+            "same_content": rk == key,
+            "same_partner_and_number": same_partner_number,
+        })
+
+    same = [c for c in compared if c["same_content"]]
+    if same:
+        return Check("duplicate", "fail", {
+            "rule": "content_key = partner_code + invoice_number + issue_date + total",
+            "content_key": key, "match": same[0], "compared": compared})
+
+    same_pn = [c for c in compared if c["same_partner_and_number"]]
+    if same_pn:
+        return Check("duplicate", "warn", {
+            "rule": "content_key = partner_code + invoice_number + issue_date + total",
+            "content_key": key,
+            "reason": "same partner and invoice number but different content -> possible revision",
+            "match": same_pn[0], "compared": compared})
+
+    return Check("duplicate", "pass", {
+        "rule": "content_key = partner_code + invoice_number + issue_date + total",
+        "content_key": key, "registered_count": len(existing), "compared": compared})

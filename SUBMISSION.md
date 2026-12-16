@@ -1,0 +1,218 @@
+# Submission
+
+- Name: riya
+- Submission date (YYYY-MM-DD): 2026-12-16
+- Hours actually spent: 1.3 h so far (13:13–14:33 on 2026-12-16, taken from `git log` and file
+  timestamps). This document is filled in at each checkpoint; this line is replaced with the
+  final figure when the work stops.
+- Repository / how to run it: this directory. `python -m app.cli batch` runs the 12 invoices and
+  posts only what the gate approves; `python -m app.cli reconcile` compares the local audit trail
+  with the API. Start `python accounting_api.py` first (unmodified, port 8080).
+  `LLM_MODE=replay` (the default) uses the committed `llm_cache/` and never calls the network, so
+  the whole batch reproduces with no API key. `LLM_MODE=live` needs `GEMINI_API_KEY` in `.env`.
+  Tests: `python -m pytest -q` (57 tests, no network).
+
+## 1. Understanding the request
+
+The client describes a typing problem: 12 supplier invoices a month, keyed by hand, backlog at
+month end, and a re-keyed invoice that reached the books twice.
+
+I did not build a faster typist. A wrong number in the accounting system is worse than a late
+one, and the mock API accepts any total that adds up internally — it cannot tell that the total
+is not what the paper says. So the problem I set out to solve is **the decision**: for each
+document, post it, hold it for a human, or refuse it, and be able to show why. Extraction is the
+easy half and the half that fails quietly. The gate, the audit trail and the duplicate rule are
+the product.
+
+Concretely, a document is posted only when the money reconciles to the printed lines, the supplier
+is identified by 登録番号 *and* name against the master, and the invoice number and issue date come
+from a deterministic parse (text PDFs) or from a model transcription with confidence ≥ 0.85 and a
+valid shape (scans). Everything else is a review case or a refusal — never a guess.
+
+## 2. What you would have asked the client
+
+| What you wanted to ask | The assumption you made | Why |
+|---|---|---|
+| What counts as "verified" before a posting? | Money must reconcile to the printed lines *and* satisfy the API's own floor rule; supplier from 登録番号 + name; number/date from deterministic parse, or ≥ 0.85 confidence plus a format check on scans. | The brief asks for verification but sets no threshold. A gate with no stated rule cannot be audited, and a silent threshold is how bad postings get in. |
+| Do scans without a text layer need OCR? | No. Render the page and let a vision model transcribe it. "No text layer" is a property of the file, not a defect in the invoice. | The brief says a missing text layer must never by itself send an invoice to review. Routing on technique rather than evidence would hold every scan forever. |
+| Is a re-scan of the same invoice a duplicate? | Yes, if partner + invoice number + issue date + total match, regardless of file bytes. | The client's incident was a re-keyed invoice, not a re-uploaded file. A hash comparison would have passed the incident straight through. |
+| A hand-written bank change on a scan — apply it? | Never. Record it as an annotation, route the document to review, and store no replacement account number anywhere. | Changing payment details from a photo is unrecoverable if the handwriting is misread, and the accounting API has no field for it anyway. |
+| Tax that does not match the printed rate — floor or half-up? | The API floors (that is its rule). A supplier whose document internally adds up but rounds half-up is a *rounding difference*. A document whose own lines contradict each other is a *data error*. | These two look almost identical numerically and need opposite handling. Conflating them turns a supplier mistake into an automatic correction. |
+| Supplier not in the master (invoice 10)? | Block. Do not invent a partner code, do not post "on account". | Without a partner code there is no correct posting, and a wrong code silently corrupts a supplier ledger. |
+| The mock API keeps records in memory and loses them on restart. Repair that? | No. Report the divergence, leave local state alone, and require an operator. | Auto-repairing destroys the evidence that the books lost data, and would re-post anything that had genuinely been deleted. |
+| Who may approve a held invoice? | A named reviewer typed into the review command. The identity is **self-declared and unverified** — there is no authentication behind it. | Section 6 of the brief asks for human judgement on 08/09; this submission provides the mechanism and the audit row, not an identity provider. |
+
+## 3. Scoping decisions
+
+**What you built**
+
+1. Text-PDF parser (pymupdf only, column-aware, multi-page) — deterministic, no model, full
+   evidence (page + bbox) per field.
+2. Vision extraction for scans and images, one call per page, every response cached to disk the
+   moment it arrives, hard per-run call budget that raises instead of continuing.
+3. Reconciliation gate: line maths, subtotal, tax per rate code floored to the API's rule, total,
+   dates — plus the distinction between `printed_total_inconsistent` and `supplier_rounding_differs`.
+4. Supplier matching on 登録番号 first, then exact/alias name (RapidFuzz), with the printed name
+   kept verbatim.
+5. Critical-field confirmation policy and a mutually exclusive decision state machine
+   (`approved | blocked | duplicate | needs_review`).
+6. Duplicate detection on a normalised content key, not a file hash.
+7. SQLite audit trail (documents, postings, reviews) and a `reconcile` command that never repairs.
+8. Review commands with revalidation and an audit row; reviewer identity is self-declared.
+9. 57 tests: reconciliation, the two rounding cases, duplicate-by-content, idempotent re-runs,
+    API 409/422 mapping, budget and replay guards, negative controls, a held-out synthetic invoice.
+
+**What you left out, and why**
+
+- *Review web UI.* Cut deliberately at this checkpoint (it is the next checkpoint's scope). The
+  review path exists as audited commands, which is enough to show the decision logic; a UI adds
+  viewing comfort, not correctness.
+- *Bounding-box highlighting in a UI.* The evidence is already stored per field; drawing it is
+  presentation work.
+- *Vision re-extraction of text PDFs as a second opinion.* Doubles cost to re-check what a
+  deterministic parse already decided; the reconciliation gate is a better second opinion.
+- *ETag/If-Match idempotency keys.* The API has no such contract, so idempotency is enforced
+  locally on the content key and verified by re-running.
+- *A UI for editing line items.* The only human corrections that matter for these 12 are "the
+  total is wrong" (09) and "the supplier must reissue" (09), both of which the review command
+  covers without letting anyone rewrite arithmetic.
+- *Email/mailbox ingestion, multi-currency, 軽減税率 bookkeeping beyond code selection.*
+
+Order was deliberate: gate and audit trail first, because they are what makes an automatic posting
+defensible; extraction breadth second; presentation last.
+
+## 4. Design and technology choices
+
+```
+file ──classify──┬─ text layer ──► deterministic parser (0 model calls) ──┐
+                 └─ scan/image ──► render page ──► Gemini vision (cached) ─┤
+                                                                          ▼
+                        partner match (登録番号 + name) ──► reconciliation ──► critical-field
+                                                                              confirmations
+                                                                                   │
+                        duplicate check (content key) ─────────────────────────► decision
+                                                                                   │
+                        approved ──► payload (no bank fields) ──► POST /invoices ─┤
+                        blocked / duplicate / needs_review ──► audit trail, no POST
+```
+
+- **pymupdf for text PDFs.** The text layer gives exact characters and coordinates; three of the
+  twelve are text PDFs and any model call on them would be pure risk. Column bucketing by x-centre
+  handles the shared right-hand column (totals, tax lines) without a template per supplier.
+- **Gemini vision for scans, one call per page.** Chosen over Tesseract (no Japanese handwriting,
+  no tables) and over a hosted document-AI service (per-page pricing, another vendor's schema, and
+  I would still have to write the same reconciliation gate). `gemini-3.5-flash-lite` is what the
+  iteration ran on: cheap, fast, and good enough on clean scans. `gemini-3.6-flash` is reserved for
+  one final-quality pass and is not used by the batch, the CLI or the tests.
+- **The model transcribes, the code decides.** The prompt forbids arithmetic ("do not calculate,
+  correct, round or reconcile"), and the response schema has no computed fields. All money checks
+  are integer arithmetic in Python against the API's floor rule.
+- **Cache on disk, keyed by content.** `sha256(file_sha256, page, prompt_version, model)`. Written
+  immediately, so a crash or a fixed parser bug costs zero extra calls, and the whole batch is
+  reproducible in `replay` mode with no key. Committed on purpose.
+- **SQLite for state.** The API keeps records in memory; the audit trail must not. One file, no
+  server, and the unique content key gives idempotency at the storage layer as well as the gate.
+- **Rejected:** hashing files for duplicate detection (defeated by a re-scan), letting the model
+  compute tax (it cannot be audited), auto-correcting a 1-yen gap (that is a supplier question, not
+  an arithmetic one), and repairing local/API divergence automatically (it hides data loss).
+
+## 5. How you used AI, and how you checked it
+
+**What you delegated to AI**
+
+The implementation was written with an AI coding agent under explicit constraints that I set from
+the brief: never modify `TAKE_HOME.md`, the fixtures or `accounting_api.py`; no Tesseract; a call
+budget that fails loudly; never log the API key; cache every response immediately; report true
+outcomes rather than predicted ones. Each checkpoint ended with me reading the diff, not the
+summary.
+
+**How you verified the output**
+
+- Opened all eight posted invoices and compared the extracted total, subtotal, tax and supplier
+  against the paper, line by line, at 3× zoom. That is how 09's 1-yen gap was caught, and how the
+  handwritten annotation on 08 was found.
+- Re-derived every posted total by hand: 304,000 + 30,400; 1,419,080 + 141,908; 75,840 + 6,067 and
+  39,500 + 3,950; 134,088 + 13,408; 110,000 + 8,936; 540,000 + 54,000.
+- Trusted the API as the oracle: read `_check_shape` and `_check_business_rules` before writing the
+  payload builder, and mapped 409 and 422 to different outcomes with tests.
+- Negative controls: corrupt one line amount and four checks must fail; delete a line amount and
+  the run must record a failure rather than crash; a review approval of 147,500 must be refused by
+  revalidation.
+- Re-ran the batch with the cache in `replay` mode: 0 model calls, 0 new postings, identical
+  accounting IDs.
+
+**A case where the AI got it wrong**
+
+Invoice 08. The model transcribed `普通 1234567` and the handwritten `5 に変更` into a single
+merged string, which reads as if the account number were `1234567 5`. I read the scan myself: the
+old number is struck through in red pen and the replacement is written beside it. The merge is
+exactly the failure mode that makes handwriting dangerous, so the pipeline never turns that string
+into a field: it is stored as an annotation, `applied: false`, and the document stays in review.
+The second case is my own reasoning: I first classified 09 as `supplier_rounding_differs`, then
+checked the two printed tax figures against each other and saw the document contradicts itself
+(134,088 + 13,408 ≠ 147,497), which is a data error, not a rounding convention. The label was wrong
+and the code now distinguishes the two by testing whether the document is self-consistent.
+
+## 6. Integrating with the accounting system
+
+| Invoice | Result | How you handled it |
+|---|---|---|
+| 01 | posted, ACC-0001 | Text PDF. 3 lines, 304,000 + 30,400 = 334,400. |
+| 02 | posted, ACC-0002 | Text PDF, 2 pages, 26 lines; totals and the お支払期日 label sit on page 2, so the parser reads every page and takes each field from where it is printed. |
+| 03 | posted, ACC-0003 | Two tax rates (8% and 10%). Tax computed per code and floored: 6,067 + 3,950 = 10,017; total 125,357. |
+| 04 | posted, ACC-0004 | Scan with a handwritten 受領 1/20 経理 stamp. Transcribed as an annotation, not a bank change, so posting was not blocked. |
+| 05 | posted, ACC-0005 | Scan with 式 lines that carry no quantity or unit price; the line amount is still checked, so the reconciliation is unaffected. |
+| 06 | posted, ACC-0006 | Printed name ヤマダ製作所 vs master 株式会社山田製作所. Matched on 登録番号 T1010001000101, not fuzzy name alone. |
+| 07 | duplicate, not posted | A re-scan of 01: different bytes, same partner + number + issue date + total. Caught on the content key, so the API never saw it. |
+| 08 | needs_review | Printed account number struck through, `5 に変更` handwritten beside it. Recorded as an annotation with `applied: false`; no replacement account number is extracted, normalised or stored. This is the human-review boundary: a human must call the supplier. |
+| 09 | needs_review | Printed 134,088 + printed tax 13,408 = 147,496, but the total box says 147,497. `printed_total_inconsistent`; the API can only accept 147,496, so 147,497 is unpostable. Both reviewer outcomes are implemented and audited — approve a corrected amount (revalidated before posting, original kept on record) and return to supplier (nothing posted). In this run 09 was returned to supplier and left unposted; no human has approved it. |
+| 10 | blocked, not posted | 新星ロジスティクス株式会社 / T9090009000909 is not in the master. Identified, refused, nothing posted — no partner code was guessed. |
+| 11 | posted, ACC-0007 | 令和8年2月5日 and 令和8年3月31日 converted to 2026-02-05 / 2026-03-31; 113,700 + 11,370 = 125,070. |
+| 12 | posted, ACC-0008 | Discount line (△30,000) handled as printed: 540,000 + 54,000 = 594,000. |
+
+**Where the reviewer comes from.** The review command requires a reviewer string and a reason, and
+writes both, with a UTC timestamp, the original total and the approved total, into `reviews`. That
+string is **self-declared**: there is no authentication, no directory lookup and no UI session
+behind it, so it records who *claimed* the decision, not who made it. Real deployment needs an
+authenticated approver before this table can be treated as evidence.
+
+## 7. Cost, limits, and risk in production
+
+- **Cost per invoice:** ≈ **$0.0024** for a scan (one page: 1,353 prompt + 1,092 image + ~650 output
+  tokens on `gemini-3.5-flash-lite` at $0.30/M input and $2.50/M output). **$0** for a text PDF,
+  which makes no model call. Checkpoint C's six calls cost $0.0142; all nine calls so far, $0.0211.
+- **Monthly cost at 1,000 invoices per month:** ≈ **$2.40** if every invoice were a one-page scan —
+  less in practice, since text PDFs are free, and a multi-page scan costs one call per page. The
+  human-review minutes dominate: at 1,000/month, even a 5% review rate is ~50 documents.
+- **Processing time per invoice:** text PDF ≈ **0.1 s** end to end (about 5 ms to parse 26 lines;
+  the rest is three small API calls); scan ≈ **5–7 s**, almost all of it the model call (5.6 s
+  measured end to end on a single-page scan while choosing a model). The full 12-file batch, all
+  cache hits, runs in 2.2 s including interpreter start.
+- **Where this breaks first:** skewed or photographed scans. Invoice 07 is such a scan: its first
+  line's amount is displaced by the skew and the model returned it as a separate, description-less
+  line, which `line_amounts` flags as a failure. It did not matter here because 07 is a duplicate,
+  but a *new* invoice in that condition would go to review every time — safe, and expensive in
+  human time. Second failure mode: a wrong total that still reconciles to the extracted lines
+  (a misread digit read consistently) cannot be caught by arithmetic; only the supplier master,
+  the duplicate key and a human can catch it. Third: the reviewer identity is self-declared, so the
+  audit trail proves *what* was decided, not *who* decided it.
+- **How you would find out if something was registered incorrectly:** `python -m app.cli reconcile`
+  compares the local audit trail with `GET /invoices` and exits non-zero on any divergence; every
+  posting row carries the exact payload that was sent and the API response; every held document
+  carries its reasons and evidence; and each model response is frozen in `llm_cache/`, so a wrong
+  extraction can be traced back to the exact transcription that produced it. What is missing is an
+  external check (supplier statement or bank debit), which is the only thing that catches a
+  consistently misread digit.
+
+## 8. What you would do with another 8 hours
+
+1. **Review UI with the evidence next to the decision** (deferred from this checkpoint). It is
+   first because 08 and 09 prove the queue is where the money is actually decided, and reviewing a
+   number without the bbox crop is how a human rubber-stamps a wrong total.
+2. **Deskew and per-page quality scoring before extraction**, so photographed invoices like 07 stop
+   losing line amounts. Second because it converts a recurring review cost into an automatic pass,
+   and the failing case is already measured.
+3. **Authenticated review identity plus an external reconciliation feed** (supplier statement or
+   bank debit) to catch the one class of error this design cannot: a digit misread consistently on
+   both the line and the total. Third because it is the only remaining hole, but it depends on
+   systems outside this repository.

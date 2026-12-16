@@ -1,0 +1,92 @@
+{
+  "key": "101b08bdcead6063c2c28942e32f9bb4",
+  "model": "gemini-3.5-flash-lite",
+  "file_sha256": "e50ba1855a427d89aaef091a5adff7d1e05aec133a593e783cc5f65f09e6b747",
+  "page": 1,
+  "prompt_version": "v1",
+  "created_utc": "2026-12-16T08:22:25+00:00",
+  "usage": {
+    "prompt_tokens": 1353,
+    "output_tokens": 757,
+    "thought_tokens": 0,
+    "image_tokens": 1092,
+    "total_tokens": 2110
+  },
+  "finish_reason": "STOP",
+  "response": {
+    "invoice_number": "YM-2026-0107",
+    "issue_date": "2026年1月7日",
+    "due_date": "2026年2月28日",
+    "partner_name": "株式会社山田製作所",
+    "registration_no": "T1010001000101",
+    "partner_address": "神奈川県横浜市港北区新横浜2-3-4",
+    "lines": [
+      {
+        "description": "精密部品A-100",
+        "quantity": "",
+        "unit": "",
+        "unit_price": "",
+        "rate_percent": "",
+        "amount": "",
+        "tax_code": ""
+      },
+      {
+        "description": "精密部品B-220",
+        "quantity": "120",
+        "unit": "個",
+        "unit_price": "1,250",
+        "rate_percent": "",
+        "amount": "150,000",
+        "tax_code": ""
+      },
+      {
+        "description": "梱包・輸送費",
+        "quantity": "40",
+        "unit": "個",
+        "unit_price": "3,400",
+        "rate_percent": "",
+        "amount": "136,000",
+        "tax_code": ""
+      },
+      {
+        "description": "",
+        "quantity": "",
+        "unit": "式",
+        "unit_price": "",
+        "rate_percent": "",
+        "amount": "18,000",
+        "tax_code": ""
+      }
+    ],
+    "subtotal": "304,000",
+    "tax_amount": "30,400",
+    "total_amount": "334,400",
+    "tax_breakdown": [
+      {
+        "rate_percent": "10",
+        "base": "304,000",
+        "tax": "30,400"
+      }
+    ],
+    "handwritten_annotations": [],
+    "notes": [
+      "お支払期日: 2026年2月28日",
+      "お振込先: 架空銀行 丸の内支店 普通 1234567"
+    ],
+    "suspicious_notes": [],
+    "confidence": {
+      "invoice_number": 1.0,
+      "issue_date": 1.0,
+      "due_date": 1.0,
+      "partner_name": 1.0,
+      "registration_no": 1.0
+    },
+    "evidence": {
+      "invoice_number": "YM-2026-0107",
+      "issue_date": "2026年1月7日",
+      "due_date": "2026年2月28日",
+      "partner_name": "株式会社山田製作所",
+      "registration_no": "T1010001000101"
+    }
+  }
+}
